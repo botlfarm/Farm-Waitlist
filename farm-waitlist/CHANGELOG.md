@@ -1,53 +1,54 @@
 # Changelog
 
-All notable changes to Farm Waitlist are documented in this file.
+All notable changes to Farm Waitlist are documented in this file by timestamp.
 
-## [1.0.10] - 2026-11-27
+## 2026-11-28 09:30
 
-### Changes
+### Added
 
-- Delete UNRELEASED.md
-
-## [1.0.9] - 2026-11-27
+- **Inline Tracked Item & Odoo Auto-Match Keywords Editor**: added an **Edit** button to every configured Tracked Item in **Settings → Tracked Items** so you can edit Odoo Auto-Match Keywords (as well as item name, unit label, supply mode, default daily production, and safety buffer) directly in place without deleting or recreating the item.
 
 ### Changed
 
+- **Timestamped Changelog & Conflict-Free GitHub Releases**: moved `CHANGELOG.md` and `farm-waitlist/CHANGELOG.md` to clean timestamp headings (`YYYY-MM-DD HH:MM`) managed strictly here; GitHub Actions still auto-generates semver version numbers, builds multi-arch Home Assistant images, and creates GitHub Releases from new changelog entries without ever modifying `CHANGELOG.md`, `farm-waitlist/CHANGELOG.md`, or `package.json`.
+
+## 2026-11-27 19:30
+
+### Added
+
+- **Per-Item Tracking & Public Display Granularity**: added configurable **Internal Tracking Step** (default `0.5`) and **Public Calendar Display** (default `1` / whole numbers) settings to every Tracked Item in **Settings → Tracked Items** (both when creating items and inline on existing items). The public availability calendar now conservatively rounds down to each item's configured public display granularity—showing whole numbers by default with zero decimals—while internal supply tracking keeps full fractional precision.
+
+### Changed
+
+- **Pre-Approval "Open in Email" New-Tab & 1-Click Clickable-Link Copy**: clicking **Open in Email** in the Pre-Approval modal now opens the pre-filled email compose window in a new tab (`target="_blank"`) while simultaneously copying the clickable-link HTML version of the message to your clipboard in the same single click so you can paste formatted hyperlinks straight into the body.
 - **Dimmer Past Calendar Days & Mobile Collapse**: past days on the main calendar are now clearly dimmed and labeled `· Past` (brightening smoothly on hover/focus so you can still review past orders or counts), and on mobile screens past days of the current week start collapsed into a 1-tap **Show / Hide** summary bar so mobile opens straight onto Today.
-- **Side-by-Side Order Compare & Merge Review Modal**: matching a cancelled pre-order with a replacement order or merging duplicate orders now opens a spacious 2-column comparison modal showing both orders side by side (role, status, pickup date, pickup channel, items, notes, and Odoo chatter with differences highlighted), a pickup date & items picker that defaults to the actual/active order over a cancelled pre-order, and a live **What Will Change When You Approve** summary before any changes are applied.
-- **Direct-in-Changelog Release Workflow**: removed `UNRELEASED.md` in favor of adding new changes directly at the top of `CHANGELOG.md` without a version heading; the CI release build stamps the new version number at the top after tests and Docker builds succeed and automatically skips any already-released duplicate bullets.
 
 ### Fixed
 
 - **Live Drag-and-Drop Supply Preview Accuracy**: fixed the calendar's live drag-and-drop preview to subtract daily **Self Consumption** and **Walk-Up / Market** counts identically to the authoritative supply forecast, so dragging an order across days shows the exact post-drop numbers without shifting unrelated days.
+
+## 2026-11-26
+
+### Changed
+
+- **Side-by-Side Order Compare & Merge Review Modal**: matching a cancelled pre-order with a replacement order or merging duplicate orders now opens a spacious 2-column comparison modal showing both orders side by side (role, status, pickup date, pickup channel, items, notes, and Odoo chatter with differences highlighted), a pickup date & items picker that defaults to the actual/active order over a cancelled pre-order, and a live **What Will Change When You Approve** summary before any changes are applied.
+
+### Fixed
+
 - **Prevented Midnight Availability Snippet Timestamp Bumps**: routine non-availability edits (such as adding unslotted waitlist orders or updating order notes) no longer leave a pending-publish flag that waits until midnight to republish when yesterday rolls into the past, skipped no-op checks now clear any stale pending flag immediately, and background auto-publishes display the exact time availability was edited rather than when the background sync timer woke up.
 - **Backup Restore Reliability & Clarity**: fixed empty-body JSON `POST` requests on restore endpoints (which reverse proxies and Home Assistant Ingress could reject), normalized created snapshots out of WAL mode and validated WAL backups in a temporary copy so no stray `-wal`/`-shm` sidecars are created in the backups folder, automatically reset focused item selection when a restored database uses different item IDs, labeled automatic `pre-restore` snapshots clearly as **Previous DB (before restore)**, and added a post-restore confirmation banner showing exact restored item/order counts with a 1-click **View Restored Calendar** button.
 
-## [1.0.7] - 2026-11-25
+## 2026-11-25
 
 ### Added
 
 - **Overdue & Hold Cutoff Action Prompts**: unconfirmed **Pre-Approved** orders whose pickup day has passed or whose **Hold Cutoff** timer has expired now surface in the top **Needs Attention** banner (and inside the Order Detail Drawer) with 1-click **Mark Confirmed**, **Bump → Next Pickup Day** (respecting the pickup channel's active days and resetting the hold timer), and **Return to Waitlist** buttons—all with Undo support.
 - **Hold & Public Order Cutoff Template Variables**: added `{{hold_cutoff}}` (e.g., `48 hours`), `{{hold_cutoff_by}}`, and `{{hold_cutoff_date}}` (tied to your Hold Cutoff Threshold) plus `{{order_cutoff}}` (e.g., `Fri, Nov 27 at 4:00 PM`), `{{order_cutoff_date}}`, and `{{order_cutoff_time}}` (automatically calculated from your active Public Order Cutoff Rules in **Availability Snippet** for the order's pickup date) to **Settings → Templates & Holds** with live sample previews.
-
-## [1.0.6] - 2026-11-25
-
-### Added
-
 - **Walk-Up / Market** consumption line right below **Self Consumption** in daily supply numbers (Day Detail Drawer & calendar cells): record day-of walk-up and market sales not tracked elsewhere so they deduct from daily stock, carry-over, and future ATP reservations cleanly without creating separate orders.
-
-## [1.0.5] - 2026-11-25
-
-### Added
-
 - **Read-Only Backup Preview Mode** in Settings → **Backup & Restore**: click **Preview** on any stored SQLite snapshot to browse its calendar, orders, supply counts, standing orders, and settings in strict read-only mode before deciding whether to restore it—complete with a persistent top banner showing the previewed filename, all edits and background jobs safely blocked, 1-click **Exit Preview & Return to Live**, and a 2-step **Restore This Backup** button.
 - **Expanded Pre-Approval Message Template Variables & Quick Contact Actions**: added `{{first_name}}` and `{{last_name}}` (split on whitespace), year-free and alternate date formats (`{{date_short}}` e.g. `Sat, Nov 28`, `{{date_long}}`, `{{date_md}}`, `{{date_numeric}}`, `{{weekday}}`), and `{{order_ref}}` with live sample previews in Settings; the Pre-Approval modal now also displays the customer's **Email** and **Phone** with 1-click **Copy** buttons and a pre-filled **Open in Email (`mailto:`)** link.
 - **Self Consumption** line in daily supply numbers (Day Detail Drawer & calendar cells): record eggs/items set aside for personal or farm use so they deduct from daily availability, carry-over, and future ATP reservations just like an order without cluttering your order list or needing to be moved around.
 - **Sandbox Mode** in Settings → **Backup & Restore**: automatically saves a `pre-sandbox` backup snapshot of your live database and opens a separate duplicate copy for safe experimentation, with a persistent amber top banner across the entire app, live website publishing and scheduled jobs paused while active, and 1-click exit back to your untouched live database.
-
-## [1.0.4] - 2026-11-25
-
-### Added
-
 - **Ignore completely** option for **Ignored Off-Season Date Ranges** in Settings: choose whether a date range skips new imports only or also immediately clears already-imported Odoo orders in that range off your waitlist, calendar, and alerts (with 1-click Undo support), plus a 1-click toggle on existing ranges.
 - Quick **Publish to Website** button right next to **Pull from Odoo** on the main calendar toolbar, complete with an amber pending-edits indicator whenever unpublished availability changes exist.
 - 1-click **Replace with New Quotation** matching for cancelled/removed Odoo waitlist quotations: automatically matches newly arrived quotations in the waitlist for the same customer, preserves the scheduled calendar slot and combined notes/chatter, and displays the full **Order Chain** (e.g., `S00100 → S00105`) in the Order Detail Drawer.
@@ -59,21 +60,9 @@ All notable changes to Farm Waitlist are documented in this file.
 - Merging a cancelled or older waitlist quotation with a newer active Odoo quotation now promotes the live replacement quotation as the primary tracked Odoo ID so future syncs keep updating chatter, quantities, and final confirmation automatically.
 - Clicking **Keep** on a removed Odoo quotation now stays dismissed across future Odoo syncs.
 - Renamed **Sync Now** to **Pull from Odoo** (and **Publish Now** to **Publish to Website**) across the calendar toolbar and Public Availability Snippet view so pulling orders from Odoo and publishing public availability are unmistakably distinct.
-- Moved GitHub Actions changelog/version updates and commit/push to run **after** all tests and both `aarch64`/`amd64` Docker builds succeed so failed builds never update `CHANGELOG.md` or bump versions prematurely.
+- Moved GitHub Actions version bumps and commit/push to run **after** all tests and both `aarch64`/`amd64` Docker builds succeed so failed builds never bump versions prematurely.
 
-## [1.0.3] - 2026-11-24
-
-### Changed
-
-- Hardened GitHub Pages **Automatic Sync** with two guardrails: auto-publishing now only triggers after real user edits to inventory, orders, or snippet settings (never on midnight date rollovers or cutoff clock ticks, preserving an honest *"Availability accurate as of..."* timestamp), and waits for a configurable **Quiet Delay** (default 15 min idle) so mid-session changes are never pushed prematurely.
-
-## [1.0.2] - 2026-11-24
-
-### Changed
-
-- Automated release workflow now automatically increments the add-on patch version in `farm-waitlist/config.yaml` (if not manually bumped) and publishes release notes into `CHANGELOG.md`, `farm-waitlist/CHANGELOG.md`, and the GitHub Release.
-
-## [1.0.1] - 2026-11-24
+## 2026-11-24
 
 ### Added
 
@@ -88,16 +77,16 @@ All notable changes to Farm Waitlist are documented in this file.
 
 ### Changed
 
+- Hardened GitHub Pages **Automatic Sync** with two guardrails: auto-publishing now only triggers after real user edits to inventory, orders, or snippet settings (never on midnight date rollovers or cutoff clock ticks, preserving an honest *"Availability accurate as of..."* timestamp), and waits for a configurable **Quiet Delay** (default 15 min idle) so mid-session changes are never pushed prematurely.
 - Waitlist queue now highlights arrival dates prominently and sorts oldest arrivals first by default until manually reordered.
 - Smoothed waitlist and calendar drag-and-drop interactions with FLIP card glide transitions, anti-jitter swap guards, animated calendar preview slot expansion, zero-flicker cell hover transitions, optimistic drop settling, and frame-rate-normalized edge auto-scrolling.
-- Automated release changelog workflow updates both `CHANGELOG.md` and `farm-waitlist/CHANGELOG.md` on release.
 
 ### Fixed
 
 - Fixed pre-approval rich copy pasting white text on a dark/black background into email clients.
 
-## [1.0.0] - 2026-11-23
+## 2026-11-23
 
-### Features
+### Added
 
 - Initial release of Farm Waitlist Home Assistant add-on with calendar supply forecasting, waitlist scheduling, standing recurring orders, Odoo 19.3 read-only sync, pre-approval templates, public availability snippet, and SQLite backups.

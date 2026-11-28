@@ -2780,12 +2780,26 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       },
     ];
 
+    const writeMock = vi.fn().mockResolvedValue(undefined);
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     const origClipboard = navigator.clipboard;
+    const origClipboardItem = (globalThis as { ClipboardItem?: unknown }).ClipboardItem;
+    const capturedClipboardPayloads: Array<Record<string, Blob>> = [];
+    class MockClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+        capturedClipboardPayloads.push(items);
+      }
+    }
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+      configurable: true,
+      value: MockClipboardItem,
+    });
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: {
-        write: vi.fn().mockResolvedValue(undefined),
+        write: writeMock,
         writeText: writeTextMock,
       },
     });
@@ -2803,7 +2817,8 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
             JSON.stringify({
               order: updated,
               selectedTemplateId: 'default-email',
-              message: 'Hi Alice, your 2 dozens Standard Eggs is ready for Mon, Nov 23!',
+              message:
+                'Hi Alice, your 2 dozens Standard Eggs is ready for Mon, Nov 23! Order at <a href="https://botlfarm.com/shop">BOTL Farm Store</a>.',
             }),
             { status: 200 }
           );
@@ -2845,17 +2860,38 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       await user.click(screen.getByTestId('pre-approval-copy-phone-btn'));
       expect(writeTextMock).toHaveBeenCalledWith('555-867-5309');
 
-      // Mailto link contains recipient, subject with short date/ref, and plain-text message body
+      // Mailto link opens in a new tab with clean plain-text body (no raw HTML tags)
       const mailtoLink = screen.getByTestId('pre-approval-mailto-link');
+      expect(mailtoLink).toHaveAttribute('target', '_blank');
+      expect(mailtoLink).toHaveAttribute('rel', 'noopener noreferrer');
       const href = mailtoLink.getAttribute('href') ?? '';
       expect(href.startsWith('mailto:alice@example.com?subject=')).toBe(true);
       const decodedHref = decodeURIComponent(href);
       expect(decodedHref).toContain('Order Pre-Approved — Mon, Nov 23 (S00501)');
-      expect(decodedHref).toContain('Hi Alice, your 2 dozens Standard Eggs is ready for Mon, Nov 23!');
+      expect(decodedHref).toContain(
+        'Hi Alice, your 2 dozens Standard Eggs is ready for Mon, Nov 23! Order at BOTL Farm Store (https://botlfarm.com/shop).'
+      );
+      expect(decodedHref).not.toContain('<a href=');
+
+      // Single click on Open in Email also copies clickable-link HTML version to clipboard and shows confirmation hint
+      await user.click(mailtoLink);
+      expect(writeMock).toHaveBeenCalledTimes(1);
+      expect(capturedClipboardPayloads).toHaveLength(1);
+      const htmlBlobText = await capturedClipboardPayloads[0]['text/html'].text();
+      expect(htmlBlobText).toContain(
+        '<a href="https://botlfarm.com/shop" target="_blank" rel="noopener noreferrer">BOTL Farm Store</a>'
+      );
+      expect(await screen.findByTestId('pre-approval-mailto-copied-hint')).toHaveTextContent(
+        /clickable-link version copied to clipboard/i
+      );
     } finally {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
         value: origClipboard,
+      });
+      Object.defineProperty(globalThis, 'ClipboardItem', {
+        configurable: true,
+        value: origClipboardItem,
       });
     }
   });
@@ -3550,6 +3586,137 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
     expect(monPast).toHaveAttribute('data-mobile-collapsed', 'true');
     expect(monPast.className).toContain('hidden md:flex');
+  });
+
+  it('lets operators configure per-item tracking and public display granularities in Settings and applies tracking step in DayDetailDrawer', async () => {
+    const user = userEvent.setup();
+    const ws = makeBaseWorkspace();
+    ws.items[0] = {
+      ...ws.items[0],
+      trackingGranularity: 0.25,
+      publicDisplayGranularity: 1,
+    };
+
+    const createdItems: Array<Record<string, unknown>> = [];
+    const updatedItems: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input === './api/items' && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          createdItems.push(parsed);
+          const created = {
+            ...ws.items[0],
+            id: 99,
+            name: String(parsed.name ?? 'New Item'),
+            unitLabel: String(parsed.unitLabel ?? 'lbs'),
+            trackingGranularity: Number(parsed.trackingGranularity ?? 0.5),
+            publicDisplayGranularity: Number(parsed.publicDisplayGranularity ?? 1),
+          };
+          ws.items = [...ws.items, created];
+          return new Response(JSON.stringify(created), { status: 201 });
+        }
+        if (input.startsWith('./api/items/') && init?.method === 'PUT') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          updatedItems.push({ url: input, body: parsed });
+          const id = Number(input.split('/').pop());
+          ws.items = ws.items.map((it) => (it.id === id ? { ...it, ...parsed } : it));
+          return new Response(JSON.stringify(ws.items.find((it) => it.id === id)), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    render(<App />);
+
+    // 1. Open DayDetailDrawer for Mon Nov 23 -> numeric inputs use Standard Eggs' trackingGranularity (0.25)
+    await user.click(await screen.findByTestId('day-header-2026-11-23'));
+    expect(await screen.findByTestId('day-detail-drawer')).toBeInTheDocument();
+    expect(screen.getByTestId('day-actual-on-hand-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-self-consumption-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-walk-up-consumption-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-est-produced-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-actual-end-of-day-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-extra-buffer-input')).toHaveAttribute('step', '0.25');
+    expect(screen.getByTestId('day-buffer-override-input')).toHaveAttribute('step', '0.25');
+    await user.click(screen.getByTestId('close-day-drawer-btn'));
+
+    // 2. Navigate to Settings -> Tracked Items
+    await user.click(screen.getByTestId('nav-settings'));
+    expect(await screen.findByTestId('settings-view')).toBeInTheDocument();
+
+    // Existing item row shows current granularities and allows inline edits
+    const trackSelect = screen.getByTestId('item-tracking-granularity-1') as HTMLSelectElement;
+    const publicSelect = screen.getByTestId('item-public-granularity-1') as HTMLSelectElement;
+    expect(trackSelect.value).toBe('0.25');
+    expect(publicSelect.value).toBe('1');
+
+    await user.selectOptions(publicSelect, '5');
+    await waitFor(() => {
+      expect(updatedItems).toContainEqual({
+        url: './api/items/1',
+        body: { publicDisplayGranularity: 5 },
+      });
+    });
+
+    await user.selectOptions(trackSelect, '0.5');
+    await waitFor(() => {
+      expect(updatedItems).toContainEqual({
+        url: './api/items/1',
+        body: { trackingGranularity: 0.5 },
+      });
+    });
+
+    // 3. Add a new Tracked Item with custom tracking and public display granularities
+    await user.type(screen.getByTestId('settings-item-name-input'), 'Duck Eggs');
+    await user.selectOptions(screen.getByTestId('settings-item-tracking-granularity-select'), '0.1');
+    await user.selectOptions(screen.getByTestId('settings-item-public-granularity-select'), '0.5');
+    expect(screen.getByTestId('settings-item-prod-input')).toHaveAttribute('step', '0.1');
+    await user.click(screen.getByTestId('settings-add-item-btn'));
+
+    await waitFor(() => {
+      expect(createdItems).toHaveLength(1);
+      expect(createdItems[0]).toMatchObject({
+        name: 'Duck Eggs',
+        trackingGranularity: 0.1,
+        publicDisplayGranularity: 0.5,
+      });
+    });
+
+    // 4. Edit existing Tracked Item's Odoo auto-match keywords and buffer inline
+    await user.click(screen.getByTestId('edit-item-1'));
+    expect(screen.getByTestId('edit-item-form-1')).toBeInTheDocument();
+    const keywordsInput = screen.getByTestId('edit-item-keywords-1');
+    await user.clear(keywordsInput);
+    await user.type(keywordsInput, 'standard, large eggs, pasture eggs, STANDARD');
+    const bufferInput = screen.getByTestId('edit-item-buffer-1');
+    await user.clear(bufferInput);
+    await user.type(bufferInput, '6');
+    await user.click(screen.getByTestId('save-item-edit-1'));
+
+    await waitFor(() => {
+      expect(updatedItems).toContainEqual({
+        url: './api/items/1',
+        body: {
+          name: 'Standard Eggs',
+          unitLabel: 'dozens',
+          supplyMode: 'continuous',
+          defaultDailyProduction: 15,
+          globalSafetyBuffer: 6,
+          keywordRules: ['standard', 'large eggs', 'pasture eggs'],
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('edit-item-form-1')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('item-keywords-display-1')).toHaveTextContent(
+      'standard, large eggs, pasture eggs'
+    );
   });
 });
 

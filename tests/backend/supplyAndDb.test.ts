@@ -69,7 +69,7 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const mgr = new DatabaseManager(dbPath, backupDir);
     const res = await mgr.init('America/New_York');
 
-    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(res.preMigrateBackup).toBeNull();
     expect(listTrackedItems(mgr.db)).toHaveLength(0);
     expect(listPickupChannels(mgr.db)).toHaveLength(0);
@@ -87,15 +87,15 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const extendedMigrations: Migration[] = [
       ...MIGRATIONS,
       {
-        version: 11,
+        version: 12,
         name: 'add_test_marker_table',
-        sql: 'CREATE TABLE IF NOT EXISTS migration_v11_test (id INTEGER PRIMARY KEY);',
+        sql: 'CREATE TABLE IF NOT EXISTS migration_v12_test (id INTEGER PRIMARY KEY);',
       },
     ];
 
     const mgr2 = new DatabaseManager(dbPath, backupDir, extendedMigrations);
     const res = await mgr2.init('America/New_York');
-    expect(res.appliedVersions).toEqual([11]);
+    expect(res.appliedVersions).toEqual([12]);
     expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
     expect(fs.existsSync(path.join(backupDir, res.preMigrateBackup!))).toBe(true);
     mgr2.close();
@@ -2786,6 +2786,136 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
         surviving.items.map(({ trackedItemId, quantity }) => ({ trackedItemId, quantity }))
       ).toEqual([{ trackedItemId: itemId, quantity: 3 }]);
       expect(surviving.chatter).toHaveLength(2);
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
+
+  it('persists per-item trackingGranularity and publicDisplayGranularity and applies them to /api/snippet', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    const fixedNow = new Date('2026-11-23T15:00:00.000Z');
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => fixedNow,
+    });
+    const server = app.listen(0);
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      // 1. Default granularities when omitted on POST /api/items (track 0.5, public display 1)
+      const createDefaultRes = await fetch(`http://127.0.0.1:${port}/api/items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Standard Eggs',
+          unitLabel: 'dozens',
+          supplyMode: 'continuous',
+          defaultDailyProduction: 10,
+          globalSafetyBuffer: 0,
+          includeInPublicSnippet: true,
+        }),
+      });
+      expect(createDefaultRes.status).toBe(201);
+      const eggs = (await createDefaultRes.json()) as {
+        id: number;
+        trackingGranularity: number;
+        publicDisplayGranularity: number;
+      };
+      expect(eggs.trackingGranularity).toBe(0.5);
+      expect(eggs.publicDisplayGranularity).toBe(1);
+
+      // Set fractional morning stock of 2.5 dozens on today (2026-11-23)
+      const supplyRes = await fetch(`http://127.0.0.1:${port}/api/supply/${eggs.id}/2026-11-23`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actualOnHand: 2.5,
+          estProduced: 0,
+          actualEndOfDay: null,
+          cascadeForward: false,
+          bufferOverride: null,
+        }),
+      });
+      expect(supplyRes.status).toBe(200);
+
+      // Public availability must show whole number ~2 dozens (no decimal!)
+      const pubWholeRes = await fetch(`http://127.0.0.1:${port}/api/snippet?weeks=1`);
+      expect(pubWholeRes.status).toBe(200);
+      const pubWhole = (await pubWholeRes.json()) as {
+        days: Array<{ date: string; items: Array<{ approxAvailable: number; approxLabel: string }> }>;
+        html: string;
+      };
+      const todayWhole = pubWhole.days.find((d) => d.date === '2026-11-23')!;
+      expect(todayWhole.items[0].approxAvailable).toBe(2);
+      expect(todayWhole.items[0].approxLabel).toBe('Limited (~2 dozens)');
+      expect(pubWhole.html).not.toContain('2.5');
+
+      // 2. Update item granularity via PUT /api/items/:id -> track 0.25, public display 0.5
+      const updateRes = await fetch(`http://127.0.0.1:${port}/api/items/${eggs.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackingGranularity: 0.25,
+          publicDisplayGranularity: 0.5,
+        }),
+      });
+      expect(updateRes.status).toBe(200);
+      const updatedEggs = (await updateRes.json()) as {
+        trackingGranularity: number;
+        publicDisplayGranularity: number;
+      };
+      expect(updatedEggs.trackingGranularity).toBe(0.25);
+      expect(updatedEggs.publicDisplayGranularity).toBe(0.5);
+
+      // Public availability now reflects 0.5 granularity (~2.5 dozens)
+      const pubHalfRes = await fetch(`http://127.0.0.1:${port}/api/snippet?weeks=1`);
+      expect(pubHalfRes.status).toBe(200);
+      const pubHalf = (await pubHalfRes.json()) as {
+        days: Array<{ date: string; items: Array<{ approxAvailable: number; approxLabel: string }> }>;
+      };
+      const todayHalf = pubHalf.days.find((d) => d.date === '2026-11-23')!;
+      expect(todayHalf.items[0].approxAvailable).toBe(2.5);
+      expect(todayHalf.items[0].approxLabel).toBe('Limited (~2.5 dozens)');
+
+      // 3. Edit Odoo auto-match keywords (and later clear them) via PUT /api/items/:id
+      const kwUpdateRes = await fetch(`http://127.0.0.1:${port}/api/items/${eggs.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          keywordRules: ['standard', 'large eggs', 'pasture eggs'],
+          globalSafetyBuffer: 3,
+        }),
+      });
+      expect(kwUpdateRes.status).toBe(200);
+      const withKeywords = (await kwUpdateRes.json()) as {
+        keywordRules: string[];
+        globalSafetyBuffer: number;
+      };
+      expect(withKeywords.keywordRules).toEqual(['standard', 'large eggs', 'pasture eggs']);
+      expect(withKeywords.globalSafetyBuffer).toBe(3);
+
+      const clearKwRes = await fetch(`http://127.0.0.1:${port}/api/items/${eggs.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keywordRules: [] }),
+      });
+      expect(clearKwRes.status).toBe(200);
+      const clearedKeywords = (await clearKwRes.json()) as { keywordRules: string[] };
+      expect(clearedKeywords.keywordRules).toEqual([]);
     } finally {
       server.close();
       mgr.close();

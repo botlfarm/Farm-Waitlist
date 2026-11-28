@@ -88,6 +88,8 @@ export interface TrackedItem {
   defaultDailyProduction: number;
   globalSafetyBuffer: number;
   includeInPublicSnippet: boolean;
+  trackingGranularity?: number;
+  publicDisplayGranularity?: number;
   keywordRules: string[];
   sortOrder: number;
   createdAt: string;

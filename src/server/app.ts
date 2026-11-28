@@ -4,6 +4,9 @@ import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import {
+  DEFAULT_PUBLIC_DISPLAY_GRANULARITY,
+  DEFAULT_TRACKING_GRANULARITY,
+  normalizeGranularity,
   renderPreApprovalMessage,
   selectBestPreApprovalTemplate,
 } from '../shared/generators';
@@ -351,6 +354,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       defaultDailyProduction = 0,
       globalSafetyBuffer = 0,
       includeInPublicSnippet = true,
+      trackingGranularity = DEFAULT_TRACKING_GRANULARITY,
+      publicDisplayGranularity = DEFAULT_PUBLIC_DISPLAY_GRANULARITY,
       keywordRules = [],
     } = req.body ?? {};
 
@@ -367,6 +372,14 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     const keywords = Array.isArray(keywordRules)
       ? keywordRules.map((k) => String(k).trim()).filter(Boolean)
       : [];
+    const normalizedTrackingGranularity = normalizeGranularity(
+      trackingGranularity,
+      DEFAULT_TRACKING_GRANULARITY
+    );
+    const normalizedPublicDisplayGranularity = normalizeGranularity(
+      publicDisplayGranularity,
+      DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+    );
     const maxSort = (
       db.prepare('SELECT COALESCE(MAX(sort_order), -1) as m FROM tracked_items').get() as {
         m: number;
@@ -377,9 +390,10 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       .prepare(
         `INSERT INTO tracked_items (
           name, unit_label, is_active, supply_mode, default_daily_production,
-          global_safety_buffer, include_in_public_snippet, keyword_rules_json,
+          global_safety_buffer, include_in_public_snippet, tracking_granularity,
+          public_display_granularity, keyword_rules_json,
           sort_order, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         name.trim(),
@@ -389,6 +403,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         Number(defaultDailyProduction) || 0,
         Math.max(0, Number(globalSafetyBuffer) || 0),
         includeInPublicSnippet ? 1 : 0,
+        normalizedTrackingGranularity,
+        normalizedPublicDisplayGranularity,
         JSON.stringify(keywords),
         maxSort + 1,
         nowIso,
@@ -435,6 +451,20 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       typeof body.includeInPublicSnippet === 'boolean'
         ? body.includeInPublicSnippet
         : existing.includeInPublicSnippet;
+    const trackingGranularity =
+      body.trackingGranularity !== undefined
+        ? normalizeGranularity(
+            body.trackingGranularity,
+            existing.trackingGranularity ?? DEFAULT_TRACKING_GRANULARITY
+          )
+        : (existing.trackingGranularity ?? DEFAULT_TRACKING_GRANULARITY);
+    const publicDisplayGranularity =
+      body.publicDisplayGranularity !== undefined
+        ? normalizeGranularity(
+            body.publicDisplayGranularity,
+            existing.publicDisplayGranularity ?? DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+          )
+        : (existing.publicDisplayGranularity ?? DEFAULT_PUBLIC_DISPLAY_GRANULARITY);
     const keywordRules = Array.isArray(body.keywordRules)
       ? body.keywordRules.map((k: unknown) => String(k).trim()).filter(Boolean)
       : existing.keywordRules;
@@ -443,7 +473,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       `UPDATE tracked_items SET
          name = ?, unit_label = ?, is_active = ?, supply_mode = ?,
          default_daily_production = ?, global_safety_buffer = ?,
-         include_in_public_snippet = ?, keyword_rules_json = ?, updated_at = ?
+         include_in_public_snippet = ?, tracking_granularity = ?,
+         public_display_granularity = ?, keyword_rules_json = ?, updated_at = ?
        WHERE id = ?`
     ).run(
       name,
@@ -453,6 +484,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       defaultDailyProduction,
       globalSafetyBuffer,
       includeInPublicSnippet ? 1 : 0,
+      trackingGranularity,
+      publicDisplayGranularity,
       JSON.stringify(keywordRules),
       new Date().toISOString(),
       id

@@ -232,6 +232,8 @@ export const api = {
     defaultDailyProduction: number;
     globalSafetyBuffer: number;
     includeInPublicSnippet: boolean;
+    trackingGranularity?: number;
+    publicDisplayGranularity?: number;
     keywordRules: string[];
   }) =>
     requestJson<TrackedItem>('./api/items', {

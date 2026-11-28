@@ -8,8 +8,11 @@ import {
   generatePublicAvailability,
   isSafeHttpUrl,
   normalizeCutoffRules,
+  normalizeGranularity,
+  parseKeywordRulesInput,
   resolveHoldCutoffValues,
   resolvePublicOrderCutoffValues,
+  roundPublicAvailabilityQty,
   serializeAvailabilityForHash,
 } from '../../src/shared/generators';
 import {
@@ -640,6 +643,157 @@ describe('Shared Generators Helper Unit Tests', () => {
     const payloadA = buildPublicAvailabilityJsonPayload(resA);
     const payloadB = buildPublicAvailabilityJsonPayload(resB);
     expect(serializeAvailabilityForHash(payloadA)).toBe(serializeAvailabilityForHash(payloadB));
+  });
+
+  it('normalizes item granularities and conservatively rounds public availability quantities', () => {
+    expect(normalizeGranularity(undefined, 0.5)).toBe(0.5);
+    expect(normalizeGranularity(null, 1)).toBe(1);
+    expect(normalizeGranularity(0, 1)).toBe(1);
+    expect(normalizeGranularity(-2, 0.5)).toBe(0.5);
+    expect(normalizeGranularity('not-a-number', 1)).toBe(1);
+    expect(normalizeGranularity(0.001, 0.5)).toBe(0.01);
+    expect(normalizeGranularity(250, 1)).toBe(100);
+    expect(normalizeGranularity(0.25, 0.5)).toBe(0.25);
+    expect(normalizeGranularity('5', 1)).toBe(5);
+
+    // Default whole-number display (granularity = 1): never leaks decimals like 0.5 or 2.5
+    expect(roundPublicAvailabilityQty(0, 1)).toBe(0);
+    expect(roundPublicAvailabilityQty(-3, 1)).toBe(0);
+    expect(roundPublicAvailabilityQty(0.5, 1)).toBe(0);
+    expect(roundPublicAvailabilityQty(0.95, 1)).toBe(0);
+    expect(roundPublicAvailabilityQty(1, 1)).toBe(1);
+    expect(roundPublicAvailabilityQty(2.5, 1)).toBe(2);
+    expect(roundPublicAvailabilityQty(6.9, 1)).toBe(6);
+
+    // Half, quarter, tenth, and bulk-increment granularities
+    expect(roundPublicAvailabilityQty(0.25, 0.5)).toBe(0);
+    expect(roundPublicAvailabilityQty(0.5, 0.5)).toBe(0.5);
+    expect(roundPublicAvailabilityQty(2.75, 0.5)).toBe(2.5);
+    expect(roundPublicAvailabilityQty(2.6, 0.25)).toBe(2.5);
+    expect(roundPublicAvailabilityQty(2.75, 0.25)).toBe(2.75);
+    expect(roundPublicAvailabilityQty(0.3, 0.1)).toBe(0.3);
+    expect(roundPublicAvailabilityQty(4.9, 5)).toBe(0);
+    expect(roundPublicAvailabilityQty(14.5, 5)).toBe(10);
+    expect(roundPublicAvailabilityQty(27, 10)).toBe(20);
+
+    // Keyword parsing trims whitespace, splits on commas/newlines, removes empties, and deduplicates case-insensitively
+    expect(parseKeywordRulesInput('')).toEqual([]);
+    expect(parseKeywordRulesInput(' , , \n ')).toEqual([]);
+    expect(
+      parseKeywordRulesInput(' Standard Eggs, large eggs , standard eggs,\nPasture Eggs,  ')
+    ).toEqual(['Standard Eggs', 'large eggs', 'Pasture Eggs']);
+  });
+
+  it('applies per-item publicDisplayGranularity consistently across generatePublicAvailability HTML and JSON payload', () => {
+    const wholeEggs: TrackedItem = {
+      ...eggsItem,
+      id: 1,
+      name: 'Standard Eggs',
+      unitLabel: 'dozens',
+      defaultDailyProduction: 10,
+      globalSafetyBuffer: 0,
+      trackingGranularity: 0.5,
+      publicDisplayGranularity: 1,
+    };
+    const halfDuckEggs: TrackedItem = {
+      ...eggsItem,
+      id: 2,
+      name: 'Duck Eggs',
+      unitLabel: 'dozens',
+      defaultDailyProduction: 4,
+      globalSafetyBuffer: 0,
+      trackingGranularity: 0.5,
+      publicDisplayGranularity: 0.5,
+    };
+    const bulkGreens: TrackedItem = {
+      ...eggsItem,
+      id: 3,
+      name: 'Salad Mix',
+      unitLabel: 'bags',
+      defaultDailyProduction: 20,
+      globalSafetyBuffer: 0,
+      trackingGranularity: 1,
+      publicDisplayGranularity: 5,
+    };
+
+    const days = projectDailySupply({
+      items: [wholeEggs, halfDuckEggs, bulkGreens],
+      entries: [
+        {
+          id: 1,
+          trackedItemId: 1,
+          date: '2026-11-23',
+          actualOnHand: 0.5,
+          estProduced: 0,
+          actualEndOfDay: null,
+          isCascadeAnchor: false,
+          bufferOverride: null,
+          notes: null,
+        },
+        {
+          id: 2,
+          trackedItemId: 2,
+          date: '2026-11-23',
+          actualOnHand: 2.75,
+          estProduced: 0,
+          actualEndOfDay: null,
+          isCascadeAnchor: false,
+          bufferOverride: null,
+          notes: null,
+        },
+        {
+          id: 3,
+          trackedItemId: 3,
+          date: '2026-11-23',
+          actualOnHand: 14,
+          estProduced: 0,
+          actualEndOfDay: null,
+          isCascadeAnchor: false,
+          bufferOverride: null,
+          notes: null,
+        },
+      ],
+      orders: [],
+      startDate: '2026-11-23',
+      endDate: '2026-11-29',
+      today: '2026-11-23',
+    });
+
+    const res = generatePublicAvailability({
+      items: [wholeEggs, halfDuckEggs, bulkGreens],
+      days,
+      channels: [],
+      today: '2026-11-23',
+      weeks: 1,
+      timezone: 'America/New_York',
+      now: new Date('2026-11-23T15:00:00Z'),
+    });
+    const jsonPayload = buildPublicAvailabilityJsonPayload(res, new Date('2026-11-23T15:00:00Z'));
+
+    const dayResult = res.days.find((d) => d.date === '2026-11-23')!;
+    const dayJson = jsonPayload.calendarDays.find((d) => d.date === '2026-11-23')!;
+    expect(dayJson.items).toEqual(dayResult.items);
+
+    // 0.5 dozens tracked with whole-number public display -> 0 / Waitlist Full (never ~0.5)
+    const eggsOut = dayResult.items.find((i) => i.trackedItemId === 1)!;
+    expect(eggsOut.approxAvailable).toBe(0);
+    expect(eggsOut.status).toBe('Waitlist Full');
+    expect(eggsOut.approxLabel).toBe('Waitlist Full');
+    expect(res.html).not.toContain('~0.5 dozens');
+
+    // 2.75 dozens tracked with 0.5 public display -> 2.5
+    const duckOut = dayResult.items.find((i) => i.trackedItemId === 2)!;
+    expect(duckOut.approxAvailable).toBe(2.5);
+    expect(duckOut.status).toBe('Limited');
+    expect(duckOut.approxLabel).toBe('Limited (~2.5 dozens)');
+    expect(res.html).toContain('~2.5 dozens');
+
+    // 14 bags tracked with 5-unit public display -> 10
+    const greensOut = dayResult.items.find((i) => i.trackedItemId === 3)!;
+    expect(greensOut.approxAvailable).toBe(10);
+    expect(greensOut.status).toBe('Available');
+    expect(greensOut.approxLabel).toBe('Available (~10 bags)');
+    expect(res.html).toContain('~10 bags');
   });
 });
 

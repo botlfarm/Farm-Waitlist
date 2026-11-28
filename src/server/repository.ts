@@ -1,4 +1,9 @@
 import type Database from 'better-sqlite3';
+import {
+  DEFAULT_PUBLIC_DISPLAY_GRANULARITY,
+  DEFAULT_TRACKING_GRANULARITY,
+  normalizeGranularity,
+} from '../shared/generators';
 import type {
   CustomerSuggestion,
   DailySupplyEntry,
@@ -35,6 +40,8 @@ export function listTrackedItems(db: Database.Database): TrackedItem[] {
     default_daily_production: number;
     global_safety_buffer: number;
     include_in_public_snippet: number;
+    tracking_granularity?: number | null;
+    public_display_granularity?: number | null;
     keyword_rules_json: string;
     sort_order: number;
     created_at: string;
@@ -50,6 +57,14 @@ export function listTrackedItems(db: Database.Database): TrackedItem[] {
     defaultDailyProduction: r.default_daily_production,
     globalSafetyBuffer: r.global_safety_buffer,
     includeInPublicSnippet: Boolean(r.include_in_public_snippet),
+    trackingGranularity: normalizeGranularity(
+      r.tracking_granularity,
+      DEFAULT_TRACKING_GRANULARITY
+    ),
+    publicDisplayGranularity: normalizeGranularity(
+      r.public_display_granularity,
+      DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+    ),
     keywordRules: safeJsonParse<string[]>(r.keyword_rules_json, []),
     sortOrder: r.sort_order,
     createdAt: r.created_at,

@@ -4,13 +4,12 @@ import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   bumpPatchVersion,
-  changelogHasVersion,
-  extractUnreleasedBody,
+  compareSemver,
+  extractReleaseNotesFromChangelog,
+  parseChangelogSections,
   readAddonVersion,
   releaseChangelog,
   resolveNextReleaseVersion,
-  splitChangelogHeaderAndHistory,
-  stampReleaseVersionInChangelog,
   writeAddonVersionText,
 } from '../../scripts/release-changelog.mjs';
 
@@ -26,9 +25,10 @@ function createTempRepo(version: string, changelog: string) {
     'utf8'
   );
   fs.writeFileSync(path.join(dir, 'CHANGELOG.md'), changelog, 'utf8');
+  fs.writeFileSync(path.join(dir, 'farm-waitlist', 'CHANGELOG.md'), changelog, 'utf8');
   fs.writeFileSync(
     path.join(dir, 'package.json'),
-    JSON.stringify({ name: 'farm-waitlist', version: '1.0.0' }, null, 2) + '\n',
+    JSON.stringify({ name: 'farm-waitlist', version: '1.0.8' }, null, 2) + '\n',
     'utf8'
   );
   return dir;
@@ -40,346 +40,183 @@ afterEach(() => {
   }
 });
 
-describe('Direct-in-CHANGELOG Release Stamping & Auto-Bump Pipeline', () => {
-  it('covers version parsing, updating, semver patch bumping, and heading detection helpers', () => {
-    const yaml = `name: Farm Waitlist\nversion: "1.0.7"\nslug: farm-waitlist\n`;
-    expect(readAddonVersion(yaml)).toBe('1.0.7');
+describe('Timestamped Changelog & Version-Only CI Release Pipeline', () => {
+  it('covers version parsing, updating, semver comparison, and patch bumping helpers', () => {
+    const yaml = `name: Farm Waitlist\nversion: "1.0.8"\nslug: farm-waitlist\n`;
+    expect(readAddonVersion(yaml)).toBe('1.0.8');
     expect(readAddonVersion('name: No Version')).toBeNull();
-    expect(writeAddonVersionText(yaml, '1.0.8')).toContain('version: "1.0.8"');
-    expect(bumpPatchVersion('1.0.7')).toBe('1.0.8');
+    expect(writeAddonVersionText(yaml, '1.0.9')).toContain('version: "1.0.9"');
+    expect(bumpPatchVersion('1.0.8')).toBe('1.0.9');
     expect(() => bumpPatchVersion('not-semver')).toThrow(/non-semver/i);
 
-    const cl = `# Changelog\n\n## [1.0.7] - 2026-11-25\n\n### Added\n\n- Something\n`;
-    expect(changelogHasVersion(cl, '1.0.7')).toBe(true);
-    expect(changelogHasVersion(cl, '1.0.8')).toBe(false);
+    expect(compareSemver('1.0.9', '1.0.10')).toBeLessThan(0);
+    expect(compareSemver('v1.2.0', '1.1.9')).toBeGreaterThan(0);
+    expect(compareSemver('1.0.8', 'v1.0.8')).toBe(0);
   });
 
-  it('splits header, unversioned top notes, and versioned history cleanly across all formats', () => {
-    const withUnversioned = `# Changelog
+  it('parses timestamped changelog sections and extracts only newly added bullets since the prior release tag', () => {
+    const prevChangelog = `# Changelog
 
-All notable changes to Farm Waitlist are documented in this file.
+All notable changes to Farm Waitlist are documented in this file by timestamp.
 
-### Added
-
-- Feature A
+## 2026-11-26
 
 ### Fixed
 
-- Bug B
+- Backup restore reliability
+`;
+    const currChangelog = `# Changelog
 
-## [1.0.7] - 2026-11-25
+All notable changes to Farm Waitlist are documented in this file by timestamp.
 
-### Added
-
-- Old Feature`;
-
-    const split1 = splitChangelogHeaderAndHistory(withUnversioned);
-    expect(split1.headerPart).toBe(
-      '# Changelog\n\nAll notable changes to Farm Waitlist are documented in this file.'
-    );
-    expect(split1.unversionedPart).toContain('### Added\n\n- Feature A');
-    expect(split1.unversionedPart).toContain('### Fixed\n\n- Bug B');
-    expect(split1.historyPart).toMatch(/^## \[1\.0\.7\] - 2026-11-25/);
-
-    // Optional ## [Unreleased] header or bare bullets without subheadings
-    const withBareBullet = `# Changelog\n\nIntro line.\n\n- Quick hotfix\n\n## [1.0.7] - 2026-11-25\n\n- Old`;
-    const split2 = splitChangelogHeaderAndHistory(withBareBullet);
-    expect(split2.unversionedPart).toBe('- Quick hotfix');
-    expect(extractUnreleasedBody(split2.unversionedPart, split2.historyPart)).toBe(
-      '### Changes\n\n- Quick hotfix'
-    );
-
-    const withUnreleasedHeading = `# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Fix 1\n\n## [1.0.7] - 2026-11-25\n\n- Old`;
-    const split3 = splitChangelogHeaderAndHistory(withUnreleasedHeading);
-    expect(extractUnreleasedBody(split3.unversionedPart, split3.historyPart)).toBe(
-      '### Fixed\n\n- Fix 1'
-    );
-
-    // Clean changelog with no unversioned notes
-    const clean = `# Changelog\n\nAll notable changes.\n\n## [1.0.7] - 2026-11-25\n\n- Old`;
-    const split4 = splitChangelogHeaderAndHistory(clean);
-    expect(split4.unversionedPart).toBe('');
-    expect(split4.historyPart).toMatch(/^## \[1\.0\.7\]/);
-
-    // stampReleaseVersionInChangelog replaces the unversioned top in-place
-    const stamped = stampReleaseVersionInChangelog(
-      withUnversioned,
-      '1.0.8',
-      '2026-11-27',
-      '### Added\n\n- Feature A'
-    );
-    expect(stamped).toContain('## [1.0.8] - 2026-11-27\n\n### Added\n\n- Feature A');
-    expect(stamped).not.toContain('- Bug B');
-    expect(stamped.indexOf('## [1.0.8]')).toBeLessThan(stamped.indexOf('## [1.0.7]'));
-  });
-
-  it('stamps the version header onto unversioned top notes in CHANGELOG.md, mirrors farm-waitlist/CHANGELOG.md, syncs package.json, and writes release notes without creating UNRELEASED.md', () => {
-    const dir = createTempRepo(
-      '1.0.8',
-      `# Changelog
-
-All notable changes to Farm Waitlist are documented in this file.
+## 2026-11-28 08:30
 
 ### Added
 
-- Requested Pickup Date on waitlist cards
-- Odoo customer name autocomplete
-
-### Changed
+- Per-item tracking and public display granularity
 
 ### Fixed
 
-- Email-safe pre-approval rich copy
+- Live drag-and-drop preview accuracy
 
-## [1.0.7] - 2026-11-25
+## 2026-11-26
 
-### Features
+### Fixed
 
-- Prior release
-`
-    );
+- Backup restore reliability
+`;
 
+    const sections = parseChangelogSections(currChangelog);
+    expect(sections).toHaveLength(2);
+    expect(sections[0].heading).toBe('2026-11-28 08:30');
+    expect(sections[1].heading).toBe('2026-11-26');
+
+    const diffNotes = extractReleaseNotesFromChangelog(currChangelog, prevChangelog);
+    expect(diffNotes).toContain('## 2026-11-28 08:30');
+    expect(diffNotes).toContain('- Per-item tracking and public display granularity');
+    expect(diffNotes).toContain('- Live drag-and-drop preview accuracy');
+    expect(diffNotes).not.toContain('Backup restore reliability');
+
+    // When no previous changelog exists, extracts only the latest timestamp section
+    const topOnly = extractReleaseNotesFromChangelog(currChangelog, '');
+    expect(topOnly).toContain('## 2026-11-28 08:30');
+    expect(topOnly).not.toContain('## 2026-11-26');
+  });
+
+  it('bumps ONLY farm-waitlist/config.yaml on release and NEVER modifies CHANGELOG.md, farm-waitlist/CHANGELOG.md, or package.json', () => {
+    const prevChangelog = `# Changelog
+
+## 2026-11-26
+
+### Fixed
+
+- Older fix
+`;
+    const currChangelog = `# Changelog
+
+## 2026-11-28 08:30
+
+### Added
+
+- New granularity controls
+
+## 2026-11-26
+
+### Fixed
+
+- Older fix
+`;
+    const dir = createTempRepo('1.0.8', currChangelog);
+    const beforePkg = fs.readFileSync(path.join(dir, 'package.json'), 'utf8');
     const notesOutPath = path.join(dir, 'release-notes.md');
+
     const result = releaseChangelog({
       rootDir: dir,
-      dateYmd: '2026-11-27',
       notesOutPath,
       autoBump: true,
-      hasTag: () => false,
-    });
-
-    expect(result.released).toBe(true);
-    expect(result.autoBumped).toBe(false);
-    expect(result.version).toBe('1.0.8');
-
-    const rootChangelog = fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8');
-    const addonChangelog = fs.readFileSync(path.join(dir, 'farm-waitlist', 'CHANGELOG.md'), 'utf8');
-    expect(addonChangelog).toBe(rootChangelog);
-
-    expect(rootChangelog).toContain('## [1.0.8] - 2026-11-27');
-    expect(rootChangelog).toContain('### Added\n\n- Requested Pickup Date on waitlist cards');
-    expect(rootChangelog).toContain('### Fixed\n\n- Email-safe pre-approval rich copy');
-    expect(rootChangelog).not.toContain('### Changed');
-    expect(rootChangelog.indexOf('## [1.0.8]')).toBeLessThan(rootChangelog.indexOf('## [1.0.7]'));
-
-    // After stamping, zero unversioned notes remain at the top and UNRELEASED.md is not created
-    expect(splitChangelogHeaderAndHistory(rootChangelog).unversionedPart).toBe('');
-    expect(fs.existsSync(path.join(dir, 'UNRELEASED.md'))).toBe(false);
-
-    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
-      version: string;
-    };
-    expect(pkg.version).toBe('1.0.8');
-
-    const notesOut = fs.readFileSync(notesOutPath, 'utf8');
-    expect(notesOut).toContain('- Requested Pickup Date on waitlist cards');
-    expect(notesOut).toContain('- Email-safe pre-approval rich copy');
-  });
-
-  it('automatically skips duplicate bullets that already appear in prior released versions', () => {
-    const dir = createTempRepo(
-      '1.0.7',
-      `# Changelog
-
-All notable changes to Farm Waitlist are documented in this file.
-
-### Added
-
-- Already shipped feature from 1.0.7
-- Brand new feature for 1.0.8
-
-### Fixed
-
-- Already shipped fix from 1.0.6
-
-## [1.0.7] - 2026-11-25
-
-### Added
-
-- Already shipped feature from 1.0.7
-
-## [1.0.6] - 2026-11-25
-
-### Fixed
-
-- Already shipped fix from 1.0.6
-`
-    );
-
-    const result = releaseChangelog({
-      rootDir: dir,
-      dateYmd: '2026-11-27',
-      autoBump: true,
-      hasTag: () => false,
+      existingTags: ['v1.0.7', 'v1.0.8'],
+      previousChangelogText: prevChangelog,
     });
 
     expect(result.released).toBe(true);
     expect(result.autoBumped).toBe(true);
-    expect(result.version).toBe('1.0.8');
-    expect(result.notes).toBe('### Added\n\n- Brand new feature for 1.0.8');
+    expect(result.version).toBe('1.0.9');
 
-    const updated = fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8');
-    const v108Block = updated.slice(updated.indexOf('## [1.0.8]'), updated.indexOf('## [1.0.7]'));
-    expect(v108Block).toContain('- Brand new feature for 1.0.8');
-    expect(v108Block).not.toContain('Already shipped feature from 1.0.7');
-    expect(v108Block).not.toContain('Already shipped fix from 1.0.6');
-    expect(v108Block).not.toContain('### Fixed');
-  });
+    // ONLY farm-waitlist/config.yaml is bumped
+    const updatedConfig = fs.readFileSync(path.join(dir, 'farm-waitlist', 'config.yaml'), 'utf8');
+    expect(readAddonVersion(updatedConfig)).toBe('1.0.9');
 
-  it('auto-bumps patch version in config.yaml when current version already exists in git tags or CHANGELOG.md', () => {
-    const dir = createTempRepo(
-      '1.0.7',
-      `# Changelog
-
-### Added
-
-- Default README for public availability repo
-
-## [1.0.6] - 2026-11-25
-
-### Added
-
-- Earlier release
-`
-    );
-
-    const result = releaseChangelog({
-      rootDir: dir,
-      dateYmd: '2026-11-27',
-      autoBump: true,
-      hasTag: (v: string) => v === '1.0.7',
-    });
-
-    expect(result.released).toBe(true);
-    expect(result.autoBumped).toBe(true);
-    expect(result.version).toBe('1.0.8');
-
-    const configYaml = fs.readFileSync(path.join(dir, 'farm-waitlist', 'config.yaml'), 'utf8');
-    expect(readAddonVersion(configYaml)).toBe('1.0.8');
-    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
-      version: string;
-    };
-    expect(pkg.version).toBe('1.0.8');
-
-    const changelog = fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8');
-    expect(changelog).toContain('## [1.0.8] - 2026-11-27');
-    expect(changelog).toContain('- Default README for public availability repo');
+    // CHANGELOG.md, farm-waitlist/CHANGELOG.md, and package.json remain byte-for-byte untouched!
+    expect(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8')).toBe(currChangelog);
     expect(fs.readFileSync(path.join(dir, 'farm-waitlist', 'CHANGELOG.md'), 'utf8')).toBe(
-      changelog
+      currChangelog
     );
+    expect(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).toBe(beforePkg);
+
+    // GitHub Release notes contain only the newly added timestamped entry
+    const notesOut = fs.readFileSync(notesOutPath, 'utf8');
+    expect(notesOut).toContain('## 2026-11-28 08:30');
+    expect(notesOut).toContain('- New granularity controls');
+    expect(notesOut).not.toContain('Older fix');
   });
 
-  it('does not double-bump when author manually bumped config.yaml to a new minor/major version', () => {
-    const dir = createTempRepo(
-      '1.1.0',
-      `# Changelog
+  it('self-heals past the highest git tag even if config.yaml is behind existing tags', () => {
+    const dir = createTempRepo('1.0.8', '# Changelog\n\n## 2026-11-28 09:00\n\n- Fresh change\n');
 
-### Added
+    const resolved = resolveNextReleaseVersion({
+      rootDir: dir,
+      autoBump: true,
+      existingTags: ['v1.0.8', 'v1.0.9', 'v1.0.10'],
+    });
+    expect(resolved.version).toBe('1.0.11');
+    expect(resolved.autoBumped).toBe(true);
+  });
 
-- Major feature
-
-## [1.0.7] - 2026-11-25
-
-### Added
-
-- Earlier change
-`
-    );
+  it('respects a manual minor/major bump in config.yaml when that tag does not yet exist', () => {
+    const dir = createTempRepo('1.1.0', '# Changelog\n\n## 2026-11-28 09:00\n\n- Major feature\n');
 
     const result = releaseChangelog({
       rootDir: dir,
-      dateYmd: '2026-11-27',
       autoBump: true,
-      hasTag: (v: string) => v === '1.0.7',
+      existingTags: ['v1.0.8', 'v1.0.9'],
     });
-
     expect(result.released).toBe(true);
     expect(result.autoBumped).toBe(false);
     expect(result.version).toBe('1.1.0');
   });
 
-  it('leaves top unversioned notes untouched when autoBump is false and version already exists in CHANGELOG.md', () => {
-    const changelog = `# Changelog
-
-### Added
-
-- Next feature for 1.0.8
-
-## [1.0.7] - 2026-11-25
-
-### Added
-
-- Something
-`;
-    const dir = createTempRepo('1.0.7', changelog);
+  it('falls back cleanly when CHANGELOG.md has no new entries since the previous release tag', () => {
+    const unchanged = `# Changelog\n\n## 2026-11-26\n\n- Already shipped\n`;
+    const dir = createTempRepo('1.0.8', unchanged);
 
     const result = releaseChangelog({
       rootDir: dir,
-      dateYmd: '2026-11-27',
-      autoBump: false,
-      hasTag: () => false,
-    });
-    expect(result.released).toBe(false);
-    expect(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8')).toBe(changelog);
-  });
-
-  it('falls back cleanly when a version is released with no unversioned notes at the top of CHANGELOG.md', () => {
-    const dir = createTempRepo(
-      '1.0.7',
-      `# Changelog
-
-All notable changes to Farm Waitlist are documented in this file.
-
-## [1.0.7] - 2026-11-25
-
-### Added
-
-- Earlier change
-`
-    );
-
-    const result = releaseChangelog({
-      rootDir: dir,
-      dateYmd: '2026-11-27',
       autoBump: true,
-      hasTag: () => false,
-      fallbackNotes: '### Changes\n\n- Small tweak from git log',
+      existingTags: ['v1.0.8'],
+      previousChangelogText: unchanged,
+      fallbackNotes: '### Changes\n\n- Internal CI tweak',
     });
 
     expect(result.released).toBe(true);
-    expect(result.version).toBe('1.0.8');
-    const changelog = fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8');
-    expect(changelog).toContain('## [1.0.8] - 2026-11-27\n\n### Changes\n\n- Small tweak from git log');
+    expect(result.version).toBe('1.0.9');
+    expect(result.notes).toBe('### Changes\n\n- Internal CI tweak');
+    expect(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8')).toBe(unchanged);
   });
 
-  it('resolves the next release version read-only without mutating config.yaml, CHANGELOG.md, or package.json', () => {
-    const changelog = `# Changelog
-
-### Added
-
-- Pending feature
-
-## [1.0.7] - 2026-11-25
-
-### Added
-
-- Prior release
-`;
-    const dir = createTempRepo('1.0.7', changelog);
-
+  it('resolves the next release version read-only without mutating any files on disk', () => {
+    const changelog = `# Changelog\n\n## 2026-11-28 08:30\n\n- Pending feature\n`;
+    const dir = createTempRepo('1.0.8', changelog);
     const beforeConfig = fs.readFileSync(path.join(dir, 'farm-waitlist', 'config.yaml'), 'utf8');
     const beforePkg = fs.readFileSync(path.join(dir, 'package.json'), 'utf8');
 
     const resolved = resolveNextReleaseVersion({
       rootDir: dir,
       autoBump: true,
-      hasTag: () => false,
+      existingTags: ['v1.0.8'],
     });
 
-    expect(resolved.version).toBe('1.0.8');
+    expect(resolved.version).toBe('1.0.9');
     expect(resolved.autoBumped).toBe(true);
-    expect(resolved.alreadyReleased).toBe(true);
-
     expect(fs.readFileSync(path.join(dir, 'farm-waitlist', 'config.yaml'), 'utf8')).toBe(beforeConfig);
     expect(fs.readFileSync(path.join(dir, 'CHANGELOG.md'), 'utf8')).toBe(changelog);
     expect(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).toBe(beforePkg);

@@ -3,20 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const CHANGELOG_HEADER = `# Changelog
-
-All notable changes to Farm Waitlist are documented in this file.`;
-
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function parseSemverTuple(version) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(version ?? '').trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-function normalizeBulletForDedup(line) {
-  return line
-    .trim()
-    .replace(/^[-*]\s+/, '')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
+export function compareSemver(a, b) {
+  const ta = parseSemverTuple(a);
+  const tb = parseSemverTuple(b);
+  if (!ta || !tb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (ta[i] !== tb[i]) return ta[i] - tb[i];
+  }
+  return 0;
 }
 
 /**
@@ -41,7 +41,7 @@ export function writeAddonVersionText(configYamlText, nextVersion) {
 }
 
 /**
- * Increments the patch component of a semantic version string (e.g. "1.0.1" -> "1.0.2").
+ * Increments the patch component of a semantic version string (e.g. "1.0.8" -> "1.0.9").
  */
 export function bumpPatchVersion(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(.*)$/.exec(version.trim());
@@ -55,11 +55,23 @@ export function bumpPatchVersion(version) {
 }
 
 /**
- * Checks whether a changelog already contains a top-level heading for `version`.
+ * Lists all semver git tags in `rootDir` (sorted ascending by semver).
  */
-export function changelogHasVersion(changelogText, version) {
-  const re = new RegExp(`^#{1,2}\\s+\\[?v?${escapeRegex(version)}\\]?(?:\\(|\\s|$)`, 'm');
-  return re.test(changelogText);
+export function listGitSemverTags(rootDir) {
+  try {
+    const raw = execSync('git tag -l', {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return raw
+      .split(/\r?\n/)
+      .map((t) => t.trim())
+      .filter((t) => parseSemverTuple(t) !== null)
+      .sort(compareSemver);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -85,131 +97,132 @@ export function gitTagExists(rootDir, version) {
   }
 }
 
-/**
- * Splits `CHANGELOG.md` into:
- * - `headerPart`: top `# Changelog` title & intro paragraph(s)
- * - `unversionedPart`: any unversioned notes added above the first `## [x.y.z]` release heading
- * - `historyPart`: everything from the first `## [x.y.z]` release heading onward
- */
-export function splitChangelogHeaderAndHistory(changelogText) {
-  const normalized = (changelogText ?? '').replace(/\r\n/g, '\n').trim();
-  if (!normalized) {
-    return {
-      headerPart: CHANGELOG_HEADER,
-      unversionedPart: '',
-      historyPart: '',
-    };
-  }
-
-  const firstReleaseIdx = normalized.search(/^#{1,2}\s+\[?v?\d+\.\d+\.\d+/m);
-  const preHistory = firstReleaseIdx >= 0 ? normalized.slice(0, firstReleaseIdx) : normalized;
-  const historyPart = firstReleaseIdx >= 0 ? normalized.slice(firstReleaseIdx).trimStart() : '';
-
-  const preLines = preHistory.split('\n');
-  let unversionedStartLine = -1;
-  for (let i = 0; i < preLines.length; i += 1) {
-    const line = preLines[i].trimEnd();
-    if (
-      /^##\s+\[?unreleased\]?\b/i.test(line) ||
-      /^#{2,3}\s+/.test(line) ||
-      /^\s*[-*]\s+/.test(line)
-    ) {
-      unversionedStartLine = i;
-      break;
-    }
-  }
-
-  if (unversionedStartLine < 0) {
-    const headerPart = preHistory.trim() || CHANGELOG_HEADER;
-    return { headerPart, unversionedPart: '', historyPart };
-  }
-
-  const headerPart = preLines.slice(0, unversionedStartLine).join('\n').trim() || CHANGELOG_HEADER;
-  const unversionedPart = preLines.slice(unversionedStartLine).join('\n').trim();
-
-  return { headerPart, unversionedPart, historyPart };
+function normalizeBulletForDedup(line) {
+  return line
+    .trim()
+    .replace(/^[-*]\s+/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
 }
 
 /**
- * Parses unversioned notes from the top of `CHANGELOG.md`, strips HTML comments and any
- * optional `## [Unreleased]` header, keeps only non-empty sections, and automatically skips
- * any bullet whose normalized text already exists in `existingHistory` (preventing duplicates).
+ * Splits a timestamped `CHANGELOG.md` into ordered top-level `## ...` sections.
  */
-export function extractUnreleasedBody(unversionedText, existingHistory = '') {
-  const withoutComments = (unversionedText ?? '').replace(/<!--[\s\S]*?-->/g, '');
-  const lines = withoutComments.split(/\r?\n/);
-
-  const releasedBullets = new Set();
-  if (existingHistory) {
-    for (const hLine of existingHistory.split(/\r?\n/)) {
-      if (/^\s*[-*]\s+/.test(hLine)) {
-        const key = normalizeBulletForDedup(hLine);
-        if (key) releasedBullets.add(key);
-      }
-    }
-  }
-
+export function parseChangelogSections(changelogText) {
+  const normalized = (changelogText ?? '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
   const sections = [];
-  let currentHeading = null;
-  let currentLines = [];
-
-  const flush = () => {
-    const trimmedLines = currentLines
-      .map((line) => line.replace(/\s+$/, ''))
-      .filter((line, idx, arr) => {
-        if (line.trim() !== '') return true;
-        return idx > 0 && idx < arr.length - 1 && arr[idx - 1].trim() !== '';
-      });
-    const hasContent = trimmedLines.some((line) => line.trim().length > 0);
-    if (hasContent) {
-      sections.push({
-        heading: currentHeading ?? '### Changes',
-        body: trimmedLines.join('\n').trim(),
-      });
-    }
-    currentLines = [];
-  };
+  let current = null;
 
   for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    if (/^#\s+/.test(line) && !/^##/.test(line)) {
-      continue;
-    }
-    if (/^##\s+\[?unreleased\]?\b/i.test(line)) {
-      continue;
-    }
-    const subheading = /^#{2,3}\s+(.+)$/.exec(line);
-    if (subheading) {
-      flush();
-      currentHeading = `### ${subheading[1].trim()}`;
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const key = normalizeBulletForDedup(line);
-      if (key && releasedBullets.has(key)) {
-        continue;
+    const headingMatch = /^##\s+(.+?)\s*$/.exec(rawLine);
+    if (headingMatch) {
+      if (current) {
+        current.body = current.lines.join('\n').trim();
+        sections.push({ heading: current.heading, body: current.body });
       }
-      if (key) {
-        releasedBullets.add(key);
-      }
+      current = { heading: headingMatch[1].trim(), lines: [] };
+      continue;
     }
-    currentLines.push(line);
+    if (current) {
+      current.lines.push(rawLine.replace(/\s+$/, ''));
+    }
   }
-  flush();
 
-  if (sections.length === 0) {
+  if (current) {
+    current.body = current.lines.join('\n').trim();
+    sections.push({ heading: current.heading, body: current.body });
+  }
+
+  return sections.filter((s) => s.body.length > 0);
+}
+
+/**
+ * Extracts newly added changelog notes by comparing the current `CHANGELOG.md` against
+ * the version of `CHANGELOG.md` at the previous release tag (strictly read-only).
+ * - If `previousChangelogText` is provided, keeps only bullets/sections not already present
+ *   in `previousChangelogText`.
+ * - If `previousChangelogText` is empty/unavailable, returns the latest top section.
+ */
+export function extractReleaseNotesFromChangelog(currentChangelogText, previousChangelogText = '') {
+  const currentSections = parseChangelogSections(currentChangelogText);
+  if (currentSections.length === 0) {
     return '';
   }
 
-  return sections
-    .map((sec) => `${sec.heading}\n\n${sec.body}`)
-    .join('\n\n')
-    .trim();
+  if (!previousChangelogText || !previousChangelogText.trim()) {
+    const top = currentSections[0];
+    return `## ${top.heading}\n\n${top.body}`.trim();
+  }
+
+  const prevBullets = new Set();
+  for (const line of previousChangelogText.replace(/\r\n/g, '\n').split('\n')) {
+    if (/^\s*[-*]\s+/.test(line)) {
+      const key = normalizeBulletForDedup(line);
+      if (key) prevBullets.add(key);
+    }
+  }
+
+  const addedBlocks = [];
+  for (const section of currentSections) {
+    const subSections = [];
+    let currentSubheading = null;
+    let currentLines = [];
+
+    const flushSub = () => {
+      const kept = currentLines.filter((l) => l.trim().length > 0);
+      if (kept.length > 0) {
+        subSections.push(
+          currentSubheading ? `${currentSubheading}\n\n${kept.join('\n')}` : kept.join('\n')
+        );
+      }
+      currentLines = [];
+    };
+
+    for (const line of section.body.split('\n')) {
+      const trimmed = line.trim();
+      if (/^###\s+/.test(trimmed)) {
+        flushSub();
+        currentSubheading = trimmed;
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        const key = normalizeBulletForDedup(line);
+        if (key && !prevBullets.has(key)) {
+          prevBullets.add(key);
+          currentLines.push(line);
+        }
+      }
+    }
+    flushSub();
+
+    if (subSections.length > 0) {
+      addedBlocks.push(`## ${section.heading}\n\n${subSections.join('\n\n')}`);
+    }
+  }
+
+  return addedBlocks.join('\n\n').trim();
+}
+
+/**
+ * Reads `CHANGELOG.md` from the latest git semver tag (strictly read-only).
+ */
+function readChangelogAtTag(rootDir, tag) {
+  if (!tag) return '';
+  try {
+    return execSync(`git show "${tag}:CHANGELOG.md"`, {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return '';
+  }
 }
 
 /**
  * Fallback: builds a `### Changes` bullet list from git commits since the last tag
- * when `CHANGELOG.md` has no unversioned notes at the top on a release.
+ * when `CHANGELOG.md` has no new bullets since the previous release tag.
  */
 export function collectGitFallbackNotes(rootDir) {
   try {
@@ -248,101 +261,86 @@ export function collectGitFallbackNotes(rootDir) {
 }
 
 /**
- * Stamps `## [<version>] - <dateYmd>` onto the unversioned top of `CHANGELOG.md`
- * (replacing any unversioned block above the previous release cleanly in-place).
- */
-export function stampReleaseVersionInChangelog(existingChangelog, version, dateYmd, sectionBody) {
-  const { headerPart, historyPart } = splitChangelogHeaderAndHistory(existingChangelog);
-  const newSection = `## [${version}] - ${dateYmd}\n\n${sectionBody.trim()}`;
-
-  if (historyPart) {
-    return `${headerPart}\n\n${newSection}\n\n${historyPart}\n`;
-  }
-  return `${headerPart}\n\n${newSection}\n`;
-}
-
-/**
  * Resolves the target release version without modifying any files on disk.
- * Used in CI before Docker builds so image tags match the final bumped version
- * while deferring changelog/version file edits until after all builds succeed.
+ * Uses `farm-waitlist/config.yaml` and existing git tags only (`CHANGELOG.md` is timestamped
+ * and never parsed or mutated for version numbers).
  */
 export function resolveNextReleaseVersion(options = {}) {
   const rootDir = options.rootDir ?? process.cwd();
   const autoBump = Boolean(options.autoBump);
+  const existingTags = Array.isArray(options.existingTags)
+    ? [...options.existingTags].filter((t) => parseSemverTuple(t) !== null).sort(compareSemver)
+    : typeof options.hasTag === 'function'
+      ? []
+      : listGitSemverTags(rootDir);
+
   const hasTag =
     typeof options.hasTag === 'function'
       ? options.hasTag
-      : (ver) => gitTagExists(rootDir, ver);
+      : (ver) =>
+          existingTags.some((t) => t.replace(/^v/, '') === ver) || gitTagExists(rootDir, ver);
 
   const configPath = path.join(rootDir, 'farm-waitlist', 'config.yaml');
-  const rootChangelogPath = path.join(rootDir, 'CHANGELOG.md');
-
   if (!fs.existsSync(configPath)) {
     throw new Error(`Missing Home Assistant add-on config at ${configPath}`);
   }
   const configYamlRaw = fs.readFileSync(configPath, 'utf8');
-  let version = readAddonVersion(configYamlRaw);
-  if (!version) {
+  const configVersion = readAddonVersion(configYamlRaw);
+  if (!configVersion) {
     throw new Error(`Could not parse version from ${configPath}`);
   }
 
-  const existingChangelog = fs.existsSync(rootChangelogPath)
-    ? fs.readFileSync(rootChangelogPath, 'utf8')
-    : '';
+  const highestTagRaw = existingTags.length > 0 ? existingTags[existingTags.length - 1] : null;
+  const highestTagVersion = highestTagRaw ? highestTagRaw.replace(/^v/, '') : null;
 
-  const isAlreadyReleased = (ver) => changelogHasVersion(existingChangelog, ver) || hasTag(ver);
-  const alreadyReleased = isAlreadyReleased(version);
+  let version = configVersion;
+  if (highestTagVersion && compareSemver(highestTagVersion, version) > 0) {
+    version = highestTagVersion;
+  }
+
+  const alreadyReleased = hasTag(version);
   let autoBumped = false;
 
   if (alreadyReleased && autoBump) {
     let guard = 0;
-    while (isAlreadyReleased(version) && guard < 100) {
+    while (hasTag(version) && guard < 100) {
       version = bumpPatchVersion(version);
       guard += 1;
     }
+    autoBumped = true;
+  } else if (version !== configVersion && autoBump) {
     autoBumped = true;
   }
 
   return {
     version,
-    autoBumped,
+    configVersion,
+    highestTag: highestTagRaw,
+    autoBumped: autoBumped || version !== configVersion,
     alreadyReleased,
     configYamlRaw,
-    existingChangelog,
   };
 }
 
 /**
- * Stamps the resolved version heading (`## [<version>] - <YYYY-MM-DD>`) onto the unversioned
- * notes at the top of `CHANGELOG.md`, mirrors it to `farm-waitlist/CHANGELOG.md`, and syncs
- * `farm-waitlist/config.yaml` and `package.json`.
+ * Bumps ONLY `farm-waitlist/config.yaml` to the next semver release version and writes
+ * extracted GitHub Release notes to `notesOutPath` (when provided).
  *
- * When `autoBump: true` (used in CI on pushes to `main`), if the version in
- * `farm-waitlist/config.yaml` is already tagged in git OR already present in `CHANGELOG.md`,
- * the patch version is automatically incremented (e.g. `1.0.7` -> `1.0.8`) and written back
- * to `farm-waitlist/config.yaml` so Home Assistant always detects an updatable release.
- * If the author already manually bumped `config.yaml` (e.g. to `1.1.0`), that version is kept as-is.
+ * IMPORTANT: Strictly NEVER modifies `CHANGELOG.md`, `farm-waitlist/CHANGELOG.md`, or
+ * `package.json`, keeping changelogs 100% owned by the workspace so GitHub ↔ workspace
+ * syncing never collides on changelog edits.
  */
 export function releaseChangelog(options = {}) {
   const rootDir = options.rootDir ?? process.cwd();
-  const dateYmd = options.dateYmd ?? new Date().toISOString().slice(0, 10);
   const autoBump = Boolean(options.autoBump);
 
   const configPath = path.join(rootDir, 'farm-waitlist', 'config.yaml');
   const rootChangelogPath = path.join(rootDir, 'CHANGELOG.md');
-  const addonChangelogPath = path.join(rootDir, 'farm-waitlist', 'CHANGELOG.md');
-  const packageJsonPath = path.join(rootDir, 'package.json');
 
   const resolved = resolveNextReleaseVersion(options);
-  const { version, autoBumped, alreadyReleased, configYamlRaw, existingChangelog } = resolved;
+  const { version, autoBumped, alreadyReleased, highestTag, configYamlRaw } = resolved;
 
   if (alreadyReleased && !autoBump) {
-    if (
-      !fs.existsSync(addonChangelogPath) ||
-      fs.readFileSync(addonChangelogPath, 'utf8') !== existingChangelog
-    ) {
-      fs.writeFileSync(addonChangelogPath, existingChangelog, 'utf8');
-    }
     return { released: false, autoBumped: false, version, notes: '' };
   }
 
@@ -350,35 +348,20 @@ export function releaseChangelog(options = {}) {
     fs.writeFileSync(configPath, writeAddonVersionText(configYamlRaw, version), 'utf8');
   }
 
-  const { unversionedPart, historyPart } = splitChangelogHeaderAndHistory(existingChangelog);
-  let sectionBody = extractUnreleasedBody(unversionedPart, historyPart);
+  const currentChangelog = fs.existsSync(rootChangelogPath)
+    ? fs.readFileSync(rootChangelogPath, 'utf8')
+    : '';
+  const previousChangelog =
+    typeof options.previousChangelogText === 'string'
+      ? options.previousChangelogText
+      : readChangelogAtTag(rootDir, highestTag);
 
+  let sectionBody = extractReleaseNotesFromChangelog(currentChangelog, previousChangelog);
   if (!sectionBody) {
     sectionBody =
       typeof options.fallbackNotes === 'string' && options.fallbackNotes.trim()
         ? options.fallbackNotes.trim()
         : collectGitFallbackNotes(rootDir);
-  }
-
-  const nextChangelog = stampReleaseVersionInChangelog(
-    existingChangelog,
-    version,
-    dateYmd,
-    sectionBody
-  );
-  fs.writeFileSync(rootChangelogPath, nextChangelog, 'utf8');
-  fs.writeFileSync(addonChangelogPath, nextChangelog, 'utf8');
-
-  // Keep package.json version synchronized with farm-waitlist/config.yaml
-  if (fs.existsSync(packageJsonPath)) {
-    const pkgRaw = fs.readFileSync(packageJsonPath, 'utf8');
-    const updatedPkg = pkgRaw.replace(
-      /("version"\s*:\s*")([^"]+)(")/,
-      `$1${version}$3`
-    );
-    if (updatedPkg !== pkgRaw) {
-      fs.writeFileSync(packageJsonPath, updatedPkg, 'utf8');
-    }
   }
 
   if (options.notesOutPath) {
@@ -415,12 +398,10 @@ if (isDirectRun) {
     const result = releaseChangelog({ notesOutPath, autoBump });
     if (result.released) {
       console.log(
-        `${result.autoBumped ? 'Auto-bumped add-on version and stamped' : 'Stamped'} v${result.version} at the top of CHANGELOG.md and synced farm-waitlist/CHANGELOG.md`
+        `${result.autoBumped ? 'Auto-bumped farm-waitlist/config.yaml to' : 'Prepared release'} v${result.version} (CHANGELOG.md left untouched)`
       );
     } else {
-      console.log(
-        `v${result.version} is already in CHANGELOG.md — kept unversioned top notes for the next version bump.`
-      );
+      console.log(`v${result.version} is already tagged — no version bump performed.`);
     }
   }
 }

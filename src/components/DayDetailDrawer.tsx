@@ -1,6 +1,10 @@
 import { AlertTriangle, ArrowRight, CalendarPlus, Check, RotateCcw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { formatQty } from '../shared/generators';
+import {
+  DEFAULT_TRACKING_GRANULARITY,
+  formatQty,
+  normalizeGranularity,
+} from '../shared/generators';
 import { computeTier, isChannelActiveOnDate } from '../shared/supplyEngine';
 import { formatFullDisplayDate, formatShortCalendarDate } from '../shared/timezone';
 import type { CalendarDayProjection, PickupChannel, TrackedItem } from '../shared/types';
@@ -145,6 +149,10 @@ export function DayDetailDrawer({
   // Channels that are NOT already scheduled via regular weekday on this date can be toggled onto this specific event date
   const toggleableEventChannels = channels.filter(
     (c) => c.isActive && !c.allowedWeekdays.includes(day.isoWeekday)
+  );
+
+  const itemStep = String(
+    normalizeGranularity(currentItem?.trackingGranularity, DEFAULT_TRACKING_GRANULARITY)
   );
 
   const previewBaseBuffer =
@@ -425,7 +433,7 @@ export function DayDetailDrawer({
                         id="day-actual-on-hand"
                         data-testid="day-actual-on-hand-input"
                         type="number"
-                        step="0.5"
+                        step={itemStep}
                         value={actualOnHand}
                         onChange={(e) => setActualOnHand(e.target.value)}
                         placeholder={formatQty(expectedMorning)}
@@ -478,7 +486,7 @@ export function DayDetailDrawer({
                         data-testid="day-self-consumption-input"
                         type="number"
                         min="0"
-                        step="0.5"
+                        step={itemStep}
                         value={selfConsumption}
                         onChange={(e) => setSelfConsumption(e.target.value)}
                         placeholder="0"
@@ -521,7 +529,7 @@ export function DayDetailDrawer({
                         data-testid="day-walk-up-consumption-input"
                         type="number"
                         min="0"
-                        step="0.5"
+                        step={itemStep}
                         value={walkUpConsumption}
                         onChange={(e) => setWalkUpConsumption(e.target.value)}
                         placeholder="0"
@@ -629,7 +637,7 @@ export function DayDetailDrawer({
                         id="day-est-produced"
                         data-testid="day-est-produced-input"
                         type="number"
-                        step="0.5"
+                        step={itemStep}
                         value={estProduced}
                         onChange={(e) => setEstProduced(e.target.value)}
                         placeholder={formatQty(expectedHarvest)}
@@ -693,7 +701,7 @@ export function DayDetailDrawer({
                         id="day-actual-end-of-day"
                         data-testid="day-actual-end-of-day-input"
                         type="number"
-                        step="0.5"
+                        step={itemStep}
                         value={actualEndOfDay}
                         onChange={(e) => setActualEndOfDay(e.target.value)}
                         placeholder={formatQty(liveExpectedEndOfDay)}
@@ -836,7 +844,7 @@ export function DayDetailDrawer({
                     id="day-extra-buffer"
                     data-testid="day-extra-buffer-input"
                     type="number"
-                    step="0.5"
+                    step={itemStep}
                     min="0"
                     value={extraBuffer}
                     onChange={(e) => setExtraBuffer(e.target.value)}
@@ -867,7 +875,7 @@ export function DayDetailDrawer({
                       id="day-buffer-override"
                       data-testid="day-buffer-override-input"
                       type="number"
-                      step="0.5"
+                      step={itemStep}
                       min="0"
                       value={bufferOverride}
                       onChange={(e) => setBufferOverride(e.target.value)}

@@ -51,12 +51,14 @@ export function PreApprovalModal({
   const [message, setMessage] = useState(initialMessage);
   const [copiedMode, setCopiedMode] = useState<'rich' | 'plain' | null>(null);
   const [copiedContact, setCopiedContact] = useState<'email' | 'phone' | null>(null);
+  const [openedEmailCopied, setOpenedEmailCopied] = useState<'rich' | 'plain' | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setMessage(initialMessage);
     setCopiedMode(null);
     setCopiedContact(null);
+    setOpenedEmailCopied(null);
     const defaultId =
       (initialTemplateId && templates.some((t) => t.id === initialTemplateId)
         ? initialTemplateId
@@ -90,6 +92,7 @@ export function PreApprovalModal({
   const handleSelectTemplate = (tmpl: PreApprovalTemplate) => {
     setSelectedTemplateId(tmpl.id);
     setCopiedMode(null);
+    setOpenedEmailCopied(null);
     if (order) {
       setMessage(
         renderPreApprovalMessage({
@@ -134,6 +137,18 @@ export function PreApprovalModal({
       setCopiedMode('plain');
       setTimeout(() => setCopiedMode(null), 2500);
     }
+  };
+
+  const handleOpenInEmail = () => {
+    // Allow native <a target="_blank"> navigation to open the email compose tab immediately
+    // while copying the clickable-link HTML version to the clipboard in the same click.
+    const mode: 'rich' | 'plain' = hasLinks ? 'rich' : 'plain';
+    void copyRichMessageToClipboard(message).then((ok) => {
+      if (ok) {
+        setOpenedEmailCopied(mode);
+        setTimeout(() => setOpenedEmailCopied(null), 5000);
+      }
+    });
   };
 
   return (
@@ -331,6 +346,20 @@ export function PreApprovalModal({
           </div>
         </div>
 
+        {openedEmailCopied && (
+          <div
+            data-testid="pre-approval-mailto-copied-hint"
+            className="flex items-center gap-2 border-t border-[#283340] bg-[#0EA5E9]/10 px-6 py-2.5 text-xs text-[#E6EDF3]"
+          >
+            <Check className="h-3.5 w-3.5 shrink-0 text-[#4ADE80]" aria-hidden="true" />
+            <span>
+              {openedEmailCopied === 'rich'
+                ? 'Email opened in a new tab and clickable-link version copied to clipboard — select the body and paste to replace the plain link.'
+                : 'Email opened in a new tab and message copied to clipboard.'}
+            </span>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#283340] px-6 py-4">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -344,16 +373,34 @@ export function PreApprovalModal({
             {mailtoHref && (
               <a
                 href={mailtoHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={handleOpenInEmail}
                 data-testid="pre-approval-mailto-link"
                 title={
-                  customerEmail
-                    ? `Open your email app addressed to ${customerEmail} with plain-text message pre-filled`
-                    : 'Open your email app with plain-text message pre-filled'
+                  hasLinks
+                    ? customerEmail
+                      ? `Open email to ${customerEmail} in a new tab and copy the clickable-link version to your clipboard to paste in place`
+                      : 'Open email in a new tab and copy the clickable-link version to your clipboard to paste in place'
+                    : customerEmail
+                      ? `Open email to ${customerEmail} in a new tab and copy the message to your clipboard`
+                      : 'Open email in a new tab and copy the message to your clipboard'
                 }
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#38BDF8]/50 bg-[#0EA5E9]/10 px-3.5 py-2 text-xs font-semibold text-[#38BDF8] transition-colors hover:border-[#38BDF8] hover:bg-[#0EA5E9]/20"
               >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                Open in Email
+                {openedEmailCopied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[#4ADE80]" aria-hidden="true" />
+                    <span className="text-[#4ADE80]">
+                      {openedEmailCopied === 'rich' ? 'Opened & Copied Links!' : 'Opened & Copied!'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                    Open in Email
+                  </>
+                )}
               </a>
             )}
           </div>

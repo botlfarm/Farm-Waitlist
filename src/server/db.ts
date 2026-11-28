@@ -388,6 +388,14 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE daily_supply_entries ADD COLUMN walk_up_consumption REAL NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 11,
+    name: 'add_item_granularity',
+    sql: `
+      ALTER TABLE tracked_items ADD COLUMN tracking_granularity REAL NOT NULL DEFAULT 0.5;
+      ALTER TABLE tracked_items ADD COLUMN public_display_granularity REAL NOT NULL DEFAULT 1;
+    `,
+  },
 ];
 
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');

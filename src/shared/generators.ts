@@ -43,6 +43,74 @@ export function formatQty(qty: number): string {
   return Number.isInteger(qty) ? String(qty) : String(Number(qty.toFixed(2)));
 }
 
+export const DEFAULT_TRACKING_GRANULARITY = 0.5;
+export const DEFAULT_PUBLIC_DISPLAY_GRANULARITY = 1;
+
+export interface GranularityOption {
+  value: number;
+  label: string;
+}
+
+export const TRACKING_GRANULARITY_OPTIONS: GranularityOption[] = [
+  { value: 1, label: '1 (Whole units)' },
+  { value: 0.5, label: '0.5 (Half units)' },
+  { value: 0.25, label: '0.25 (Quarter units)' },
+  { value: 0.1, label: '0.1 (Tenths)' },
+  { value: 0.01, label: '0.01 (Hundredths)' },
+];
+
+export const PUBLIC_DISPLAY_GRANULARITY_OPTIONS: GranularityOption[] = [
+  { value: 1, label: '1 (Whole numbers)' },
+  { value: 0.5, label: '0.5 (Half units)' },
+  { value: 0.25, label: '0.25 (Quarter units)' },
+  { value: 0.1, label: '0.1 (Tenths)' },
+  { value: 5, label: '5 (Increments of 5)' },
+  { value: 10, label: '10 (Increments of 10)' },
+];
+
+export function normalizeGranularity(value: unknown, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    return fallback;
+  }
+  const clamped = Math.min(100, Math.max(0.01, num));
+  return Number(clamped.toFixed(4));
+}
+
+/**
+ * Conservatively rounds sellable public availability down to the item's configured
+ * public display granularity (default 1 = whole numbers, never over-promising stock
+ * or leaking sub-unit decimals onto the public calendar).
+ */
+export function roundPublicAvailabilityQty(
+  sellable: number,
+  granularity: number = DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+): number {
+  if (!Number.isFinite(sellable) || sellable <= 0) return 0;
+  const step = normalizeGranularity(granularity, DEFAULT_PUBLIC_DISPLAY_GRANULARITY);
+  const steps = Math.floor(sellable / step + 1e-9);
+  if (steps <= 0) return 0;
+  return Number((steps * step).toFixed(4));
+}
+
+/**
+ * Parses a comma- or newline-separated Odoo auto-match keywords string into a clean,
+ * trimmed, case-insensitively deduplicated keyword list.
+ */
+export function parseKeywordRulesInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw ?? '').split(/[,\r\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export function formatOrderItemsSummary(
   order: Pick<OrderRecord, 'items'>,
   itemsById: Map<number, TrackedItem>
@@ -835,16 +903,21 @@ export function generatePublicAvailability(params: {
     publicItems.map((item) => {
       const proj = dayProj?.byItem[item.id];
       const sellable = Math.max(0, proj ? proj.sellableOpen : 0);
+      const displayGranularity = normalizeGranularity(
+        item.publicDisplayGranularity,
+        DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+      );
+      const approxAvailable = roundPublicAvailabilityQty(sellable, displayGranularity);
       const limitedThreshold = Math.max(3, Math.ceil(item.defaultDailyProduction * 0.25));
       let status: 'Available' | 'Limited' | 'Waitlist Full' = 'Waitlist Full';
-      if (sellable > limitedThreshold) {
+      if (approxAvailable <= 0) {
+        status = 'Waitlist Full';
+      } else if (approxAvailable > limitedThreshold) {
         status = 'Available';
-      } else if (sellable > 0) {
+      } else {
         status = 'Limited';
       }
 
-      const approxAvailable =
-        sellable <= 0 ? 0 : sellable < 1 ? Number(sellable.toFixed(1)) : Math.floor(sellable);
       const approxLabel =
         approxAvailable <= 0
           ? 'Waitlist Full'

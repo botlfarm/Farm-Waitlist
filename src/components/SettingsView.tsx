@@ -7,6 +7,7 @@ import {
   Link2,
   Mail,
   MessageSquare,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -18,8 +19,15 @@ import {
 import { useEffect, useState, type ChangeEvent } from 'react';
 import { api } from '../lib/api';
 import {
+  DEFAULT_PUBLIC_DISPLAY_GRANULARITY,
+  DEFAULT_TRACKING_GRANULARITY,
   PRE_APPROVAL_TEMPLATE_VARIABLES,
+  PUBLIC_DISPLAY_GRANULARITY_OPTIONS,
+  TRACKING_GRANULARITY_OPTIONS,
+  formatQty,
   isSafeHttpUrl,
+  normalizeGranularity,
+  parseKeywordRulesInput,
   renderPreApprovalSamplePreview,
   resolveHoldCutoffValues,
   resolvePublicOrderCutoffValues,
@@ -114,8 +122,24 @@ export function SettingsView({
   const [supplyMode, setSupplyMode] = useState<SupplyMode>('continuous');
   const [defaultProd, setDefaultProd] = useState('12');
   const [safetyBuffer, setSafetyBuffer] = useState('4');
+  const [trackingGranularity, setTrackingGranularity] = useState<string>(
+    String(DEFAULT_TRACKING_GRANULARITY)
+  );
+  const [publicDisplayGranularity, setPublicDisplayGranularity] = useState<string>(
+    String(DEFAULT_PUBLIC_DISPLAY_GRANULARITY)
+  );
   const [includePublic, setIncludePublic] = useState(true);
   const [keywordsText, setKeywordsText] = useState('');
+
+  // --- Inline Tracked Item edit state ---
+  const [editingItemId, setEditingItemId] = useState<number | null>(null);
+  const [editItemName, setEditItemName] = useState('');
+  const [editItemUnit, setEditItemUnit] = useState('');
+  const [editItemSupplyMode, setEditItemSupplyMode] = useState<SupplyMode>('continuous');
+  const [editItemProd, setEditItemProd] = useState('0');
+  const [editItemBuffer, setEditItemBuffer] = useState('0');
+  const [editItemKeywords, setEditItemKeywords] = useState('');
+  const [savingItemEdit, setSavingItemEdit] = useState(false);
 
   // --- Pickup Channel form state ---
   const [channelName, setChannelName] = useState('');
@@ -286,10 +310,15 @@ export function SettingsView({
         defaultDailyProduction: Number(defaultProd) || 0,
         globalSafetyBuffer: Math.max(0, Number(safetyBuffer) || 0),
         includeInPublicSnippet: includePublic,
-        keywordRules: keywordsText
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
+        trackingGranularity: normalizeGranularity(
+          trackingGranularity,
+          DEFAULT_TRACKING_GRANULARITY
+        ),
+        publicDisplayGranularity: normalizeGranularity(
+          publicDisplayGranularity,
+          DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+        ),
+        keywordRules: parseKeywordRulesInput(keywordsText),
       });
       setItemName('');
       setKeywordsText('');
@@ -312,7 +341,50 @@ export function SettingsView({
     }
   };
 
+  const handleStartEditItem = (item: TrackedItem) => {
+    setEditingItemId(item.id);
+    setEditItemName(item.name);
+    setEditItemUnit(item.unitLabel);
+    setEditItemSupplyMode(item.supplyMode);
+    setEditItemProd(String(item.defaultDailyProduction));
+    setEditItemBuffer(String(item.globalSafetyBuffer));
+    setEditItemKeywords(item.keywordRules.join(', '));
+  };
+
+  const handleCancelEditItem = () => {
+    setEditingItemId(null);
+  };
+
+  const handleSaveItemEdit = async (item: TrackedItem) => {
+    const trimmedName = editItemName.trim();
+    if (!trimmedName) {
+      onToast('Item name is required', 'error');
+      return;
+    }
+    setSavingItemEdit(true);
+    try {
+      await api.updateItem(item.id, {
+        name: trimmedName,
+        unitLabel: editItemUnit.trim() || item.unitLabel,
+        supplyMode: editItemSupplyMode,
+        defaultDailyProduction: Number(editItemProd) || 0,
+        globalSafetyBuffer: Math.max(0, Number(editItemBuffer) || 0),
+        keywordRules: parseKeywordRulesInput(editItemKeywords),
+      });
+      setEditingItemId(null);
+      await onWorkspaceChanged();
+      onToast('Tracked item updated');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to update item', 'error');
+    } finally {
+      setSavingItemEdit(false);
+    }
+  };
+
   const handleDeleteItem = async (id: number) => {
+    if (editingItemId === id) {
+      setEditingItemId(null);
+    }
     try {
       await api.deleteItem(id);
       await onWorkspaceChanged();
@@ -663,7 +735,7 @@ export function SettingsView({
                     id="item-prod"
                     data-testid="settings-item-prod-input"
                     type="number"
-                    step="0.5"
+                    step={trackingGranularity}
                     min="0"
                     value={defaultProd}
                     onChange={(e) => setDefaultProd(e.target.value)}
@@ -678,7 +750,7 @@ export function SettingsView({
                     id="item-buffer"
                     data-testid="settings-item-buffer-input"
                     type="number"
-                    step="0.5"
+                    step={trackingGranularity}
                     min="0"
                     value={safetyBuffer}
                     onChange={(e) => setSafetyBuffer(e.target.value)}
@@ -686,6 +758,55 @@ export function SettingsView({
                   />
                 </div>
               </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="item-tracking-granularity"
+                    className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                  >
+                    Internal Tracking Step
+                  </label>
+                  <select
+                    id="item-tracking-granularity"
+                    data-testid="settings-item-tracking-granularity-select"
+                    value={trackingGranularity}
+                    onChange={(e) => setTrackingGranularity(e.target.value)}
+                    className="min-h-[40px] w-full rounded-md border border-[#283340] bg-[#0F1419] px-3 py-2 text-sm text-[#F0F6FC]"
+                  >
+                    {TRACKING_GRANULARITY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={String(opt.value)}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="item-public-granularity"
+                    className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                  >
+                    Public Calendar Display
+                  </label>
+                  <select
+                    id="item-public-granularity"
+                    data-testid="settings-item-public-granularity-select"
+                    value={publicDisplayGranularity}
+                    onChange={(e) => setPublicDisplayGranularity(e.target.value)}
+                    className="min-h-[40px] w-full rounded-md border border-[#283340] bg-[#0F1419] px-3 py-2 text-sm text-[#F0F6FC]"
+                  >
+                    {PUBLIC_DISPLAY_GRANULARITY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={String(opt.value)}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="-mt-2 text-[11px] text-[#8B949E]">
+                Internal stock entries step by your Tracking Step while the public calendar rounds
+                down conservatively to Public Calendar Display increments (whole numbers by default).
+              </p>
 
               <div>
                 <label htmlFor="item-keywords" className="mb-1 block text-xs font-medium text-[#C9D1D9]">
@@ -735,73 +856,320 @@ export function SettingsView({
               </p>
             ) : (
               <div className="mt-4 divide-y divide-[#283340]">
-                {items.map((item) => (
-                  <div
-                    key={item.id}
-                    data-testid={`settings-item-row-${item.id}`}
-                    className="flex flex-wrap items-center justify-between gap-4 py-3.5"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-[#F0F6FC]">{item.name}</span>
-                        <span className="text-xs text-[#8B949E]">({item.unitLabel})</span>
-                        <span
-                          className={`text-xs font-medium ${
-                            item.isActive ? 'text-[#4ADE80]' : 'text-[#8B949E]'
-                          }`}
+                {items.map((item) => {
+                  const itemTrackStep = normalizeGranularity(
+                    item.trackingGranularity,
+                    DEFAULT_TRACKING_GRANULARITY
+                  );
+                  const itemPublicStep = normalizeGranularity(
+                    item.publicDisplayGranularity,
+                    DEFAULT_PUBLIC_DISPLAY_GRANULARITY
+                  );
+                  const trackOptions = TRACKING_GRANULARITY_OPTIONS.some(
+                    (o) => o.value === itemTrackStep
+                  )
+                    ? TRACKING_GRANULARITY_OPTIONS
+                    : [
+                        ...TRACKING_GRANULARITY_OPTIONS,
+                        { value: itemTrackStep, label: `${formatQty(itemTrackStep)} (Custom)` },
+                      ];
+                  const publicOptions = PUBLIC_DISPLAY_GRANULARITY_OPTIONS.some(
+                    (o) => o.value === itemPublicStep
+                  )
+                    ? PUBLIC_DISPLAY_GRANULARITY_OPTIONS
+                    : [
+                        ...PUBLIC_DISPLAY_GRANULARITY_OPTIONS,
+                        { value: itemPublicStep, label: `${formatQty(itemPublicStep)} (Custom)` },
+                      ];
+
+                  return (
+                    <div
+                      key={item.id}
+                      data-testid={`settings-item-row-${item.id}`}
+                      className="space-y-2.5 py-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-[#F0F6FC]">{item.name}</span>
+                            <span className="text-xs text-[#8B949E]">({item.unitLabel})</span>
+                            <span
+                              className={`text-xs font-medium ${
+                                item.isActive ? 'text-[#4ADE80]' : 'text-[#8B949E]'
+                              }`}
+                            >
+                              {item.isActive ? 'Active' : 'Hidden / Off-Season'}
+                            </span>
+                          </div>
+                          <div className="mt-1 font-mono text-xs tabular-nums text-[#8B949E]">
+                            {item.supplyMode === 'continuous'
+                              ? `Continuous · ${item.defaultDailyProduction}/day`
+                              : 'Discrete Batch Drops'}{' '}
+                            · Buffer {item.globalSafetyBuffer} · Track {formatQty(itemTrackStep)} ·
+                            Public {formatQty(itemPublicStep)} ·{' '}
+                            {item.includeInPublicSnippet ? 'Public Snippet On' : 'Private'}
+                          </div>
+                          <div
+                            data-testid={`item-keywords-display-${item.id}`}
+                            className="mt-0.5 text-xs text-[#8B949E]"
+                          >
+                            {item.keywordRules.length > 0 ? (
+                              <>
+                                Keywords:{' '}
+                                <span className="text-[#C9D1D9]">
+                                  {item.keywordRules.join(', ')}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-[#6E7681]">
+                                Keywords: None (click Edit to add Odoo auto-match keywords)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid={`edit-item-${item.id}`}
+                            onClick={() =>
+                              editingItemId === item.id
+                                ? handleCancelEditItem()
+                                : handleStartEditItem(item)
+                            }
+                            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-colors ${
+                              editingItemId === item.id
+                                ? 'border-[#38BDF8] bg-[#0EA5E9]/15 text-[#38BDF8]'
+                                : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9] hover:border-[#38BDF8]'
+                            }`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            {editingItemId === item.id ? 'Editing' : 'Edit'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`toggle-item-active-${item.id}`}
+                            onClick={() =>
+                              void handleToggleItemField(item, { isActive: !item.isActive })
+                            }
+                            className="min-h-[34px] rounded-md border border-[#283340] bg-[#0F1419] px-3 py-1 text-xs font-medium text-[#C9D1D9] hover:border-[#38BDF8]"
+                          >
+                            {item.isActive ? 'Hide Off-Season' : 'Activate'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`toggle-item-public-${item.id}`}
+                            onClick={() =>
+                              void handleToggleItemField(item, {
+                                includeInPublicSnippet: !item.includeInPublicSnippet,
+                              })
+                            }
+                            className="min-h-[34px] rounded-md border border-[#283340] bg-[#0F1419] px-3 py-1 text-xs font-medium text-[#C9D1D9] hover:border-[#38BDF8]"
+                          >
+                            {item.includeInPublicSnippet ? 'Public: On' : 'Public: Off'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`delete-item-${item.id}`}
+                            onClick={() => void handleDeleteItem(item.id)}
+                            className="flex h-9 w-9 items-center justify-center rounded-md border border-[#283340] bg-[#0F1419] text-[#8B949E] hover:border-[#F87171] hover:text-[#F87171]"
+                            aria-label={`Delete ${item.name}`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {editingItemId === item.id && (
+                        <div
+                          data-testid={`edit-item-form-${item.id}`}
+                          className="space-y-3 rounded-md border border-[#38BDF8]/40 bg-[#0F1419] p-3.5"
                         >
-                          {item.isActive ? 'Active' : 'Hidden / Off-Season'}
-                        </span>
-                      </div>
-                      <div className="mt-1 font-mono text-xs tabular-nums text-[#8B949E]">
-                        {item.supplyMode === 'continuous'
-                          ? `Continuous · ${item.defaultDailyProduction}/day`
-                          : 'Discrete Batch Drops'}{' '}
-                        · Buffer {item.globalSafetyBuffer} ·{' '}
-                        {item.includeInPublicSnippet ? 'Public Snippet On' : 'Private'}
-                      </div>
-                      {item.keywordRules.length > 0 && (
-                        <div className="mt-0.5 text-xs text-[#8B949E]">
-                          Keywords: {item.keywordRules.join(', ')}
+                          <div>
+                            <label
+                              htmlFor={`edit-item-keywords-${item.id}`}
+                              className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                            >
+                              Odoo Auto-Match Keywords (comma-separated)
+                            </label>
+                            <input
+                              id={`edit-item-keywords-${item.id}`}
+                              data-testid={`edit-item-keywords-${item.id}`}
+                              type="text"
+                              value={editItemKeywords}
+                              onChange={(e) => setEditItemKeywords(e.target.value)}
+                              placeholder="e.g., standard, large eggs, pasture eggs"
+                              className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-3 py-1.5 text-sm text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                            <p className="mt-1 text-[11px] text-[#8B949E]">
+                              Odoo quotation lines containing any of these phrases will auto-match
+                              to this item during sync.
+                            </p>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div>
+                              <label
+                                htmlFor={`edit-item-name-${item.id}`}
+                                className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                              >
+                                Item Name
+                              </label>
+                              <input
+                                id={`edit-item-name-${item.id}`}
+                                data-testid={`edit-item-name-${item.id}`}
+                                type="text"
+                                value={editItemName}
+                                onChange={(e) => setEditItemName(e.target.value)}
+                                className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-3 py-1.5 text-sm text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`edit-item-unit-${item.id}`}
+                                className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                              >
+                                Unit Label
+                              </label>
+                              <input
+                                id={`edit-item-unit-${item.id}`}
+                                data-testid={`edit-item-unit-${item.id}`}
+                                type="text"
+                                value={editItemUnit}
+                                onChange={(e) => setEditItemUnit(e.target.value)}
+                                className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-3 py-1.5 text-sm text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                            <div>
+                              <label
+                                htmlFor={`edit-item-mode-${item.id}`}
+                                className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                              >
+                                Supply Mode
+                              </label>
+                              <select
+                                id={`edit-item-mode-${item.id}`}
+                                data-testid={`edit-item-mode-${item.id}`}
+                                value={editItemSupplyMode}
+                                onChange={(e) =>
+                                  setEditItemSupplyMode(e.target.value as SupplyMode)
+                                }
+                                className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-2.5 py-1.5 text-sm text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                              >
+                                <option value="continuous">Continuous Daily</option>
+                                <option value="discrete">Discrete Batch</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`edit-item-prod-${item.id}`}
+                                className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                              >
+                                Default Daily Prod
+                              </label>
+                              <input
+                                id={`edit-item-prod-${item.id}`}
+                                data-testid={`edit-item-prod-${item.id}`}
+                                type="number"
+                                step={String(itemTrackStep)}
+                                min="0"
+                                value={editItemProd}
+                                onChange={(e) => setEditItemProd(e.target.value)}
+                                className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-2.5 py-1.5 font-mono text-sm tabular-nums text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`edit-item-buffer-${item.id}`}
+                                className="mb-1 block text-xs font-medium text-[#C9D1D9]"
+                              >
+                                Safety Buffer
+                              </label>
+                              <input
+                                id={`edit-item-buffer-${item.id}`}
+                                data-testid={`edit-item-buffer-${item.id}`}
+                                type="number"
+                                step={String(itemTrackStep)}
+                                min="0"
+                                value={editItemBuffer}
+                                onChange={(e) => setEditItemBuffer(e.target.value)}
+                                className="min-h-[38px] w-full rounded-md border border-[#283340] bg-[#161D24] px-2.5 py-1.5 font-mono text-sm tabular-nums text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              data-testid={`cancel-item-edit-${item.id}`}
+                              onClick={handleCancelEditItem}
+                              disabled={savingItemEdit}
+                              className="min-h-[34px] rounded-md border border-[#283340] bg-[#161D24] px-3 py-1 text-xs font-medium text-[#C9D1D9] hover:border-[#8B949E]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`save-item-edit-${item.id}`}
+                              disabled={savingItemEdit}
+                              onClick={() => void handleSaveItemEdit(item)}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md bg-[#0EA5E9] px-3.5 py-1 text-xs font-semibold text-[#0B1117] hover:bg-[#38BDF8] disabled:opacity-50"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Save Changes
+                            </button>
+                          </div>
                         </div>
                       )}
-                    </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        data-testid={`toggle-item-active-${item.id}`}
-                        onClick={() =>
-                          void handleToggleItemField(item, { isActive: !item.isActive })
-                        }
-                        className="min-h-[34px] rounded-md border border-[#283340] bg-[#0F1419] px-3 py-1 text-xs font-medium text-[#C9D1D9] hover:border-[#38BDF8]"
-                      >
-                        {item.isActive ? 'Hide Off-Season' : 'Activate'}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`toggle-item-public-${item.id}`}
-                        onClick={() =>
-                          void handleToggleItemField(item, {
-                            includeInPublicSnippet: !item.includeInPublicSnippet,
-                          })
-                        }
-                        className="min-h-[34px] rounded-md border border-[#283340] bg-[#0F1419] px-3 py-1 text-xs font-medium text-[#C9D1D9] hover:border-[#38BDF8]"
-                      >
-                        {item.includeInPublicSnippet ? 'Public: On' : 'Public: Off'}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`delete-item-${item.id}`}
-                        onClick={() => void handleDeleteItem(item.id)}
-                        className="flex h-9 w-9 items-center justify-center rounded-md border border-[#283340] bg-[#0F1419] text-[#8B949E] hover:border-[#F87171] hover:text-[#F87171]"
-                        aria-label={`Delete ${item.name}`}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                        <label className="flex items-center gap-2 text-xs text-[#8B949E]">
+                          <span>Track Step:</span>
+                          <select
+                            data-testid={`item-tracking-granularity-${item.id}`}
+                            aria-label={`Tracking granularity for ${item.name}`}
+                            value={String(itemTrackStep)}
+                            onChange={(e) =>
+                              void handleToggleItemField(item, {
+                                trackingGranularity: Number(e.target.value),
+                              })
+                            }
+                            className="min-h-[32px] rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                          >
+                            {trackOptions.map((opt) => (
+                              <option key={opt.value} value={String(opt.value)}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="flex items-center gap-2 text-xs text-[#8B949E]">
+                          <span>Public Display:</span>
+                          <select
+                            data-testid={`item-public-granularity-${item.id}`}
+                            aria-label={`Public display granularity for ${item.name}`}
+                            value={String(itemPublicStep)}
+                            onChange={(e) =>
+                              void handleToggleItemField(item, {
+                                publicDisplayGranularity: Number(e.target.value),
+                              })
+                            }
+                            className="min-h-[32px] rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                          >
+                            {publicOptions.map((opt) => (
+                              <option key={opt.value} value={String(opt.value)}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
