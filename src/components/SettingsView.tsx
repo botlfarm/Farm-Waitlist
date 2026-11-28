@@ -29,6 +29,7 @@ import {
   normalizeGranularity,
   parseKeywordRulesInput,
   renderPreApprovalSamplePreview,
+  resolveEffectiveOrderDeadline,
   resolveHoldCutoffValues,
   resolvePublicOrderCutoffValues,
 } from '../shared/generators';
@@ -2024,10 +2025,21 @@ export function SettingsView({
                         cutoffRules: draftSettings.publicSnippetCutoffRules,
                         showSameDay: draftSettings.publicSnippetShowSameDay,
                       });
+                      const sampleDeadline = resolveEffectiveOrderDeadline({
+                        holdThresholdHours: draftSettings.holdThresholdHours,
+                        baseIso: '2026-11-25T19:00:00Z',
+                        timezone: draftSettings.timezone,
+                        pickupDate: '2026-11-28',
+                        cutoffRules: draftSettings.publicSnippetCutoffRules,
+                        showSameDay: draftSettings.publicSnippetShowSameDay,
+                      });
                       const dynamicExample = (key: string, fallback: string) => {
+                        if (key === 'place_order_by') return sampleDeadline.placeOrderBy;
+                        if (key === 'place_order_by_date') return sampleDeadline.placeOrderByDate;
+                        if (key === 'place_order_by_time') return sampleDeadline.placeOrderByTime;
                         if (key === 'hold_cutoff') return sampleHold.holdCutoff;
-                        if (key === 'hold_cutoff_by') return sampleHold.holdCutoffBy;
-                        if (key === 'hold_cutoff_date') return sampleHold.holdCutoffDate;
+                        if (key === 'hold_cutoff_by') return sampleDeadline.placeOrderBy;
+                        if (key === 'hold_cutoff_date') return sampleDeadline.placeOrderByDate;
                         if (key === 'order_cutoff') return sampleOrderCutoff.orderCutoff;
                         if (key === 'order_cutoff_date') return sampleOrderCutoff.orderCutoffDate;
                         if (key === 'order_cutoff_time') return sampleOrderCutoff.orderCutoffTime;
@@ -2039,12 +2051,13 @@ export function SettingsView({
                           { group: 'name', title: 'Name' },
                           { group: 'date', title: 'Date' },
                           { group: 'order', title: 'Order' },
+                          { group: 'deadline', title: 'Deadline' },
                           { group: 'hold', title: 'Hold' },
                           { group: 'cutoff', title: 'Cutoff' },
                         ] as const
                       ).map(({ group, title }) => (
                         <div key={group} className="flex flex-wrap items-center gap-1.5">
-                          <span className="w-11 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#8B949E]">
+                          <span className="w-14 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#8B949E]">
                             {title}
                           </span>
                           {PRE_APPROVAL_TEMPLATE_VARIABLES.filter((v) => v.group === group).map(
@@ -2073,10 +2086,12 @@ export function SettingsView({
                       ));
                     })()}
                     <p className="pt-0.5 text-[10px] text-[#8B949E]">
-                      <span className="font-medium text-[#C9D1D9]">Cutoff</span> variables use your
-                      active Public Order Cutoff Rules from{' '}
-                      <span className="text-[#C9D1D9]">Availability Snippet</span> for the
-                      order&apos;s pickup date.
+                      <span className="font-medium text-[#C9D1D9]">Deadline</span> and{' '}
+                      <span className="font-medium text-[#C9D1D9]">Hold</span> deadline tokens align
+                      your Hold window to your active Public Order Cutoff time (from{' '}
+                      <span className="text-[#C9D1D9]">Availability Snippet</span>) and
+                      automatically cap at the pickup date&apos;s order cutoff — whichever comes
+                      first.
                     </p>
                   </div>
                   <textarea
@@ -2127,7 +2142,8 @@ export function SettingsView({
             <p className="mt-1 text-xs text-[#8B949E]">
               Controls when unconfirmed Pre-Approved orders trigger the top{' '}
               <span className="text-[#C9D1D9]">Needs Attention</span> banner (to confirm, bump
-              forward, or release) and populates{' '}
+              forward, or release) and works with your Public Order Cutoff rules to populate{' '}
+              <code className="font-mono text-[#38BDF8]">{'{{place_order_by}}'}</code>,{' '}
               <code className="font-mono text-[#38BDF8]">{'{{hold_cutoff}}'}</code>,{' '}
               <code className="font-mono text-[#38BDF8]">{'{{hold_cutoff_by}}'}</code>, and{' '}
               <code className="font-mono text-[#38BDF8]">{'{{hold_cutoff_date}}'}</code> in your

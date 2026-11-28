@@ -2,6 +2,16 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-11-28 10:45
+
+### Added
+
+- **Combined Hold + Order Cutoff Pre-Approval Deadlines**: added `{{place_order_by}}`, `{{place_order_by_date}}`, and `{{place_order_by_time}}` template variables under a dedicated **Deadline** row in **Settings → Message Templates**. Deadlines align your Hold window to your active Public Order Cutoff time (for example, a 48-hour hold with a 4:00 PM cutoff approved at 1:00 PM on the 3rd yields the 5th at 4:00 PM) and automatically cap at the pickup date's order cutoff whenever that comes sooner.
+
+### Changed
+
+- **Cutoff-Aware Hold Deadlines (`{{hold_cutoff_by}}` / `{{hold_cutoff_date}}`)**: existing templates using `{{hold_cutoff_by}}` or `{{hold_cutoff_date}}` now automatically align to your active Public Order Cutoff time and cap at the pickup date's order cutoff whenever Public Order Cutoff Rules are configured (falling back to the raw hold duration when no cutoff rules are set).
+
 ## 2026-11-28 09:30
 
 ### Added

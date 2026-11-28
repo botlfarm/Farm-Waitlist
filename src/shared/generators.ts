@@ -2,6 +2,7 @@ import {
   DEFAULT_TIMEZONE,
   ISO_WEEKDAY_LABELS,
   addDays,
+  formatDateKeyInTimezone,
   formatDateLongNoYear,
   formatDateNoYear,
   formatDateNumeric,
@@ -154,7 +155,7 @@ export interface TemplateVariableMeta {
   token: string;
   label: string;
   example: string;
-  group: 'name' | 'date' | 'order' | 'hold' | 'cutoff';
+  group: 'name' | 'date' | 'order' | 'deadline' | 'hold' | 'cutoff';
 }
 
 export const PRE_APPROVAL_TEMPLATE_VARIABLES: TemplateVariableMeta[] = [
@@ -170,9 +171,42 @@ export const PRE_APPROVAL_TEMPLATE_VARIABLES: TemplateVariableMeta[] = [
   { key: 'items_summary', token: '{{items_summary}}', label: 'Items summary', example: '2 dozens Standard Eggs', group: 'order' },
   { key: 'channel', token: '{{channel}}', label: 'Pickup channel', example: 'Farm Store', group: 'order' },
   { key: 'order_ref', token: '{{order_ref}}', label: 'Order reference', example: 'S00105', group: 'order' },
+  {
+    key: 'place_order_by',
+    token: '{{place_order_by}}',
+    label: 'Order deadline (earlier of hold aligned to cutoff time or pickup cutoff)',
+    example: 'Fri, Nov 27 at 4:00 PM',
+    group: 'deadline',
+  },
+  {
+    key: 'place_order_by_date',
+    token: '{{place_order_by_date}}',
+    label: 'Order deadline date (no year)',
+    example: 'Fri, Nov 27',
+    group: 'deadline',
+  },
+  {
+    key: 'place_order_by_time',
+    token: '{{place_order_by_time}}',
+    label: 'Order deadline time',
+    example: '4:00 PM',
+    group: 'deadline',
+  },
   { key: 'hold_cutoff', token: '{{hold_cutoff}}', label: 'Hold cutoff window', example: '48 hours', group: 'hold' },
-  { key: 'hold_cutoff_by', token: '{{hold_cutoff_by}}', label: 'Hold deadline date & time', example: 'Fri, Nov 27 at 2:00 PM', group: 'hold' },
-  { key: 'hold_cutoff_date', token: '{{hold_cutoff_date}}', label: 'Hold deadline date (no year)', example: 'Fri, Nov 27', group: 'hold' },
+  {
+    key: 'hold_cutoff_by',
+    token: '{{hold_cutoff_by}}',
+    label: 'Hold deadline date & time (aligns to & caps at order cutoff)',
+    example: 'Fri, Nov 27 at 4:00 PM',
+    group: 'hold',
+  },
+  {
+    key: 'hold_cutoff_date',
+    token: '{{hold_cutoff_date}}',
+    label: 'Hold deadline date (no year, caps at order cutoff)',
+    example: 'Fri, Nov 27',
+    group: 'hold',
+  },
   { key: 'order_cutoff', token: '{{order_cutoff}}', label: 'Public order cutoff (date & time)', example: 'Fri, Nov 27 at 4:00 PM', group: 'cutoff' },
   { key: 'order_cutoff_date', token: '{{order_cutoff_date}}', label: 'Public order cutoff date (no year)', example: 'Fri, Nov 27', group: 'cutoff' },
   { key: 'order_cutoff_time', token: '{{order_cutoff_time}}', label: 'Public order cutoff time', example: '4:00 PM', group: 'cutoff' },
@@ -235,6 +269,9 @@ export function resolvePublicOrderCutoffValues(params: {
   orderCutoffDate: string;
   orderCutoffTime: string;
   hasRule: boolean;
+  hasExplicitCutoffTime: boolean;
+  cutoffDateYmd: string | null;
+  cutoffTimeHHMM: string | null;
 } {
   const pickupDate = (params.pickupDate ?? '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(pickupDate)) {
@@ -243,6 +280,9 @@ export function resolvePublicOrderCutoffValues(params: {
       orderCutoffDate: 'the order cutoff date',
       orderCutoffTime: 'the cutoff time',
       hasRule: false,
+      hasExplicitCutoffTime: false,
+      cutoffDateYmd: null,
+      cutoffTimeHHMM: null,
     };
   }
 
@@ -280,16 +320,23 @@ export function resolvePublicOrderCutoffValues(params: {
       orderCutoffDate: dateLabel,
       orderCutoffTime: timeLabel,
       hasRule: true,
+      hasExplicitCutoffTime: true,
+      cutoffDateYmd: earliest.cutoffDate,
+      cutoffTimeHHMM: earliest.cutoffTime,
     };
   }
 
   if (params.showSameDay === false) {
-    const prevDateLabel = formatDateNoYear(addDays(pickupDate, -1));
+    const prevDateYmd = addDays(pickupDate, -1);
+    const prevDateLabel = formatDateNoYear(prevDateYmd);
     return {
       orderCutoff: `${prevDateLabel} at 11:59 PM`,
       orderCutoffDate: prevDateLabel,
       orderCutoffTime: '11:59 PM',
       hasRule: true,
+      hasExplicitCutoffTime: false,
+      cutoffDateYmd: prevDateYmd,
+      cutoffTimeHHMM: '23:59',
     };
   }
 
@@ -299,6 +346,110 @@ export function resolvePublicOrderCutoffValues(params: {
     orderCutoffDate: pickupLabel,
     orderCutoffTime: 'pickup time',
     hasRule: false,
+    hasExplicitCutoffTime: false,
+    cutoffDateYmd: null,
+    cutoffTimeHHMM: null,
+  };
+}
+
+export interface EffectiveOrderDeadline {
+  placeOrderBy: string;
+  placeOrderByDate: string;
+  placeOrderByTime: string;
+  dateYmd: string;
+  timeHHMM: string;
+  alignedHoldDateYmd: string;
+  alignedHoldTimeHHMM: string;
+  source: 'hold' | 'order_cutoff';
+  alignedToCutoffTime: boolean;
+  cappedByOrderCutoff: boolean;
+}
+
+/**
+ * Combines the Hold Cutoff Window (e.g., 48 hours from approval) with the active
+ * Public Order Cutoff rules (e.g., 4:00 PM cutoff prior to pickup):
+ * 1. Computes raw hold expiry = approvalTime + holdThresholdHours in the farm timezone.
+ * 2. When an active Public Order Cutoff rule defines an explicit cutoff time (e.g., 16:00),
+ *    aligns the hold deadline to that cutoff time (same day if raw hold time <= cutoff time,
+ *    otherwise the next day's cutoff time so the full hold window is honored).
+ * 3. Returns whichever comes earlier: the aligned hold deadline or the pickup date's
+ *    active Public Order Cutoff deadline.
+ */
+export function resolveEffectiveOrderDeadline(params: {
+  holdThresholdHours?: number;
+  baseIso?: string | null;
+  timezone?: string;
+  now?: Date;
+  pickupDate?: string | null;
+  cutoffRules?: SnippetCutoffRule[];
+  showSameDay?: boolean;
+}): EffectiveOrderDeadline {
+  const safeHours =
+    typeof params.holdThresholdHours === 'number' &&
+    Number.isFinite(params.holdThresholdHours) &&
+    params.holdThresholdHours > 0
+      ? Math.round(params.holdThresholdHours)
+      : 48;
+  const tz = params.timezone || DEFAULT_TIMEZONE;
+  const baseDate = params.baseIso ? new Date(params.baseIso) : params.now ?? new Date();
+  const validBase = Number.isNaN(baseDate.getTime()) ? params.now ?? new Date() : baseDate;
+  const rawHoldInstant = new Date(validBase.getTime() + safeHours * 3_600_000);
+
+  const rawHoldDateYmd = formatDateKeyInTimezone(rawHoldInstant, tz);
+  const rawHoldTimeHHMM = formatLocalTimeHHMM(rawHoldInstant, tz);
+
+  const orderCutoff = resolvePublicOrderCutoffValues({
+    pickupDate: params.pickupDate,
+    cutoffRules: params.cutoffRules,
+    showSameDay: params.showSameDay,
+  });
+
+  let alignedHoldDateYmd = rawHoldDateYmd;
+  let alignedHoldTimeHHMM = rawHoldTimeHHMM;
+  let alignedToCutoffTime = false;
+
+  if (orderCutoff.hasExplicitCutoffTime && orderCutoff.cutoffTimeHHMM) {
+    alignedToCutoffTime = true;
+    alignedHoldTimeHHMM = orderCutoff.cutoffTimeHHMM;
+    alignedHoldDateYmd =
+      rawHoldTimeHHMM <= orderCutoff.cutoffTimeHHMM
+        ? rawHoldDateYmd
+        : addDays(rawHoldDateYmd, 1);
+  }
+
+  const alignedHoldSortKey = `${alignedHoldDateYmd}T${alignedHoldTimeHHMM}`;
+  const orderCutoffSortKey =
+    orderCutoff.hasRule && orderCutoff.cutoffDateYmd && orderCutoff.cutoffTimeHHMM
+      ? `${orderCutoff.cutoffDateYmd}T${orderCutoff.cutoffTimeHHMM}`
+      : null;
+
+  const cappedByOrderCutoff = Boolean(
+    orderCutoffSortKey && orderCutoffSortKey < alignedHoldSortKey
+  );
+
+  const finalDateYmd =
+    cappedByOrderCutoff && orderCutoff.cutoffDateYmd
+      ? orderCutoff.cutoffDateYmd
+      : alignedHoldDateYmd;
+  const finalTimeHHMM =
+    cappedByOrderCutoff && orderCutoff.cutoffTimeHHMM
+      ? orderCutoff.cutoffTimeHHMM
+      : alignedHoldTimeHHMM;
+
+  const dateLabel = formatDateNoYear(finalDateYmd);
+  const timeLabel = format24HourTimeTo12Hour(finalTimeHHMM);
+
+  return {
+    placeOrderBy: `${dateLabel} at ${timeLabel}`,
+    placeOrderByDate: dateLabel,
+    placeOrderByTime: timeLabel,
+    dateYmd: finalDateYmd,
+    timeHHMM: finalTimeHHMM,
+    alignedHoldDateYmd,
+    alignedHoldTimeHHMM,
+    source: cappedByOrderCutoff ? 'order_cutoff' : 'hold',
+    alignedToCutoffTime,
+    cappedByOrderCutoff,
   };
 }
 
@@ -315,6 +466,9 @@ interface ResolvedTemplateValues {
   itemsSummary: string;
   channel: string;
   orderRef: string;
+  placeOrderBy: string;
+  placeOrderByDate: string;
+  placeOrderByTime: string;
   holdCutoff: string;
   holdCutoffBy: string;
   holdCutoffDate: string;
@@ -337,6 +491,9 @@ function applyPreApprovalTemplateValues(template: string, values: ResolvedTempla
     .replace(/\{\{\s*items_summary\s*\}\}/gi, values.itemsSummary)
     .replace(/\{\{\s*channel\s*\}\}/gi, values.channel)
     .replace(/\{\{\s*order_ref\s*\}\}/gi, values.orderRef)
+    .replace(/\{\{\s*place_order_by_date\s*\}\}/gi, values.placeOrderByDate)
+    .replace(/\{\{\s*place_order_by_time\s*\}\}/gi, values.placeOrderByTime)
+    .replace(/\{\{\s*place_order_by\s*\}\}/gi, values.placeOrderBy)
     .replace(/\{\{\s*hold_cutoff_by\s*\}\}/gi, values.holdCutoffBy)
     .replace(/\{\{\s*hold_cutoff_date\s*\}\}/gi, values.holdCutoffDate)
     .replace(/\{\{\s*hold_cutoff\s*\}\}/gi, values.holdCutoff)
@@ -409,6 +566,15 @@ export function renderPreApprovalMessage(params: {
     cutoffRules: publicSnippetCutoffRules,
     showSameDay: publicSnippetShowSameDay,
   });
+  const effectiveDeadline = resolveEffectiveOrderDeadline({
+    holdThresholdHours,
+    baseIso: order.preApprovedAt,
+    timezone,
+    now,
+    pickupDate: effectiveYmd,
+    cutoffRules: publicSnippetCutoffRules,
+    showSameDay: publicSnippetShowSameDay,
+  });
 
   return applyPreApprovalTemplateValues(template, {
     name: nameParts.fullName,
@@ -418,7 +584,12 @@ export function renderPreApprovalMessage(params: {
     itemsSummary,
     channel,
     orderRef,
-    ...holdValues,
+    placeOrderBy: effectiveDeadline.placeOrderBy,
+    placeOrderByDate: effectiveDeadline.placeOrderByDate,
+    placeOrderByTime: effectiveDeadline.placeOrderByTime,
+    holdCutoff: holdValues.holdCutoff,
+    holdCutoffBy: effectiveDeadline.placeOrderBy,
+    holdCutoffDate: effectiveDeadline.placeOrderByDate,
     orderCutoff: orderCutoffValues.orderCutoff,
     orderCutoffDate: orderCutoffValues.orderCutoffDate,
     orderCutoffTime: orderCutoffValues.orderCutoffTime,
@@ -448,6 +619,14 @@ export function renderPreApprovalSamplePreview(
     cutoffRules: options?.publicSnippetCutoffRules,
     showSameDay: options?.publicSnippetShowSameDay,
   });
+  const effectiveDeadline = resolveEffectiveOrderDeadline({
+    holdThresholdHours: options?.holdThresholdHours ?? 48,
+    baseIso: SAMPLE_PREVIEW_ANCHOR_ISO,
+    timezone: options?.timezone ?? DEFAULT_TIMEZONE,
+    pickupDate: '2026-11-28',
+    cutoffRules: options?.publicSnippetCutoffRules,
+    showSameDay: options?.publicSnippetShowSameDay,
+  });
   return applyPreApprovalTemplateValues(template, {
     name: 'Alex Rivera',
     firstName: 'Alex',
@@ -456,7 +635,12 @@ export function renderPreApprovalSamplePreview(
     itemsSummary: '2 dozens Standard Eggs',
     channel: channelName || 'Farm Store',
     orderRef: 'S00105',
-    ...holdValues,
+    placeOrderBy: effectiveDeadline.placeOrderBy,
+    placeOrderByDate: effectiveDeadline.placeOrderByDate,
+    placeOrderByTime: effectiveDeadline.placeOrderByTime,
+    holdCutoff: holdValues.holdCutoff,
+    holdCutoffBy: effectiveDeadline.placeOrderBy,
+    holdCutoffDate: effectiveDeadline.placeOrderByDate,
     orderCutoff: orderCutoffValues.orderCutoff,
     orderCutoffDate: orderCutoffValues.orderCutoffDate,
     orderCutoffTime: orderCutoffValues.orderCutoffTime,

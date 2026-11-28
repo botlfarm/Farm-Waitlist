@@ -10,6 +10,7 @@ import {
   normalizeCutoffRules,
   normalizeGranularity,
   parseKeywordRulesInput,
+  resolveEffectiveOrderDeadline,
   resolveHoldCutoffValues,
   resolvePublicOrderCutoffValues,
   roundPublicAvailabilityQty,
@@ -555,6 +556,9 @@ describe('Shared Generators Helper Unit Tests', () => {
       ],
     });
     expect(cutoffFromRules.hasRule).toBe(true);
+    expect(cutoffFromRules.hasExplicitCutoffTime).toBe(true);
+    expect(cutoffFromRules.cutoffDateYmd).toBe('2026-11-26');
+    expect(cutoffFromRules.cutoffTimeHHMM).toBe('18:00');
     expect(cutoffFromRules.orderCutoffDate).toBe('Thu, Nov 26');
     expect(cutoffFromRules.orderCutoffTime).toBe('6:00 PM');
     expect(cutoffFromRules.orderCutoff).toBe('Thu, Nov 26 at 6:00 PM');
@@ -565,10 +569,141 @@ describe('Shared Generators Helper Unit Tests', () => {
       cutoffRules: [],
     });
     expect(fallbackNoSameDay.orderCutoff).toBe('Fri, Nov 27 at 11:59 PM');
+    expect(fallbackNoSameDay.hasExplicitCutoffTime).toBe(false);
+    expect(fallbackNoSameDay.cutoffDateYmd).toBe('2026-11-27');
 
     const missingDate = resolvePublicOrderCutoffValues({ pickupDate: null });
     expect(missingDate.hasRule).toBe(false);
+    expect(missingDate.cutoffDateYmd).toBeNull();
     expect(missingDate.orderCutoff).toBe('the order cutoff');
+  });
+
+  it('combines Hold Cutoff and Public Order Cutoff via resolveEffectiveOrderDeadline (earlier of aligned hold or pickup cutoff)', () => {
+    const fourPmDailyRule = [
+      {
+        id: 'daily-4pm',
+        enabled: true,
+        mode: 'days_before' as const,
+        daysBefore: 1,
+        cutoffWeekday: 5,
+        cutoffTime: '16:00',
+        pickupWeekdays: [],
+      },
+    ];
+
+    // Example 1: 48h hold, 4pm cutoff, approved 1pm on Dec 3, pickup Dec 8 (cutoff Dec 7 at 4pm) -> Dec 5 at 4:00 PM
+    const holdWins = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z', // Thu Dec 3, 1:00 PM EST
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-08',
+      cutoffRules: fourPmDailyRule,
+      showSameDay: true,
+    });
+    expect(holdWins.placeOrderBy).toBe('Sat, Dec 5 at 4:00 PM');
+    expect(holdWins.placeOrderByDate).toBe('Sat, Dec 5');
+    expect(holdWins.placeOrderByTime).toBe('4:00 PM');
+    expect(holdWins.dateYmd).toBe('2026-12-05');
+    expect(holdWins.timeHHMM).toBe('16:00');
+    expect(holdWins.source).toBe('hold');
+    expect(holdWins.alignedToCutoffTime).toBe(true);
+    expect(holdWins.cappedByOrderCutoff).toBe(false);
+
+    // Example 2: Same 48h hold + 4pm cutoff + approved 1pm on Dec 3, pickup Dec 5 (cutoff Dec 4 at 4pm) -> Dec 4 at 4:00 PM
+    const cutoffWins = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z', // Thu Dec 3, 1:00 PM EST
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-05',
+      cutoffRules: fourPmDailyRule,
+      showSameDay: true,
+    });
+    expect(cutoffWins.placeOrderBy).toBe('Fri, Dec 4 at 4:00 PM');
+    expect(cutoffWins.placeOrderByDate).toBe('Fri, Dec 4');
+    expect(cutoffWins.placeOrderByTime).toBe('4:00 PM');
+    expect(cutoffWins.source).toBe('order_cutoff');
+    expect(cutoffWins.cappedByOrderCutoff).toBe(true);
+
+    // Approved AFTER 4pm (Dec 3 at 6:00 PM EST) -> raw +48h is Dec 5 at 6:00 PM > 4pm -> advances to Dec 6 at 4:00 PM
+    const approvedAfterCutoff = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T23:00:00.000Z', // Thu Dec 3, 6:00 PM EST
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-10',
+      cutoffRules: fourPmDailyRule,
+    });
+    expect(approvedAfterCutoff.placeOrderBy).toBe('Sun, Dec 6 at 4:00 PM');
+    expect(approvedAfterCutoff.source).toBe('hold');
+
+    // Approved after 4pm for Dec 6 pickup (cutoff Dec 5 at 4pm) -> still capped to Dec 5 at 4:00 PM
+    const afterCutoffCapped = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T23:00:00.000Z',
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-06',
+      cutoffRules: fourPmDailyRule,
+    });
+    expect(afterCutoffCapped.placeOrderBy).toBe('Sat, Dec 5 at 4:00 PM');
+    expect(afterCutoffCapped.source).toBe('order_cutoff');
+
+    // Weekly cutoff rule (Thursday 6:00 PM for Saturday pickups)
+    const weeklyRule = [
+      {
+        id: 'thu-6pm-sat',
+        enabled: true,
+        mode: 'weekly_day' as const,
+        daysBefore: 1,
+        cutoffWeekday: 4,
+        cutoffTime: '18:00',
+        pickupWeekdays: [6],
+      },
+    ];
+    const weeklyCapped = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-11-25T19:00:00.000Z', // Wed Nov 25, 2:00 PM EST
+      timezone: 'America/New_York',
+      pickupDate: '2026-11-28', // Saturday
+      cutoffRules: weeklyRule,
+    });
+    expect(weeklyCapped.placeOrderBy).toBe('Thu, Nov 26 at 6:00 PM');
+    expect(weeklyCapped.source).toBe('order_cutoff');
+
+    // No explicit cutoff rules, showSameDay=false -> caps at day before 11:59 PM without altering earlier hold time
+    const noSameDayHoldWins = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z',
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-10',
+      cutoffRules: [],
+      showSameDay: false,
+    });
+    expect(noSameDayHoldWins.placeOrderBy).toBe('Sat, Dec 5 at 1:00 PM');
+    expect(noSameDayHoldWins.alignedToCutoffTime).toBe(false);
+
+    const noSameDayCutoffWins = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z',
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-05',
+      cutoffRules: [],
+      showSameDay: false,
+    });
+    expect(noSameDayCutoffWins.placeOrderBy).toBe('Fri, Dec 4 at 11:59 PM');
+    expect(noSameDayCutoffWins.source).toBe('order_cutoff');
+
+    // No cutoff rules & showSameDay=true -> falls back cleanly to raw hold expiry
+    const rawFallback = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z',
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-05',
+      cutoffRules: [],
+      showSameDay: true,
+    });
+    expect(rawFallback.placeOrderBy).toBe('Sat, Dec 5 at 1:00 PM');
+    expect(rawFallback.source).toBe('hold');
+    expect(rawFallback.alignedToCutoffTime).toBe(false);
+    expect(rawFallback.cappedByOrderCutoff).toBe(false);
   });
 
   it('validates safe HTTP URLs, normalizes cutoff rules, and strips volatile clock fields in serializeAvailabilityForHash', () => {

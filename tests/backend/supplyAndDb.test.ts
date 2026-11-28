@@ -2513,6 +2513,128 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
     }
   });
 
+  it('combines Hold Cutoff (48h) and Public Order Cutoff (4:00 PM) on pre-approval so customers get the earlier of aligned hold or pickup cutoff', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    // Approved at 1:00 PM EST on Thu, Dec 3, 2026
+    const fixedNow = new Date('2026-12-03T18:00:00.000Z');
+    const nowIso = fixedNow.toISOString();
+
+    const itemId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO tracked_items (name, unit_label, is_active, supply_mode, default_daily_production, global_safety_buffer, include_in_public_snippet, sort_order, created_at, updated_at)
+           VALUES ('Standard Eggs', 'dozens', 1, 'continuous', 12, 0, 1, 1, ?, ?)`
+        )
+        .run(nowIso, nowIso).lastInsertRowid
+    );
+    const channelId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO pickup_channels (name, allowed_weekdays_json, color_token, is_active, sort_order)
+           VALUES ('Farm Store', '[1,2,3,4,5,6,7]', 'sky', 1, 1)`
+        )
+        .run().lastInsertRowid
+    );
+
+    const templateBody =
+      'Hi {{first_name}}, place your order by {{place_order_by}} ({{place_order_by_date}} at {{place_order_by_time}}; hold={{hold_cutoff_by}}; pickup cutoff={{order_cutoff}}) for {{date_short}}.';
+    mgr.updateSettings({
+      holdThresholdHours: 48,
+      preApprovalTemplate: templateBody,
+      preApprovalTemplates: [
+        {
+          id: 'default',
+          name: 'Default',
+          format: 'plain',
+          body: templateBody,
+          channelIds: [],
+          itemIds: [],
+          isDefault: true,
+        },
+      ],
+      publicSnippetShowSameDay: true,
+      publicSnippetCutoffRules: [
+        {
+          id: 'daily-4pm',
+          enabled: true,
+          mode: 'days_before',
+          daysBefore: 1,
+          cutoffWeekday: 5,
+          cutoffTime: '16:00',
+          pickupWeekdays: [],
+        },
+      ],
+    });
+
+    // Order A: Pickup Tue Dec 8 (order cutoff Mon Dec 7 4pm) -> 48h hold aligned to 4pm wins (Sat Dec 5 4pm)
+    const farOrderId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, pickup_channel_id, created_at, updated_at)
+           VALUES ('manual', 'slotted', 'specific_date', '2026-12-08', 'Farah Far', ?, ?, ?)`
+        )
+        .run(channelId, nowIso, nowIso).lastInsertRowid
+    );
+    // Order B: Pickup Sat Dec 5 (order cutoff Fri Dec 4 4pm) -> pickup cutoff wins (Fri Dec 4 4pm)
+    const soonOrderId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, pickup_channel_id, created_at, updated_at)
+           VALUES ('manual', 'slotted', 'specific_date', '2026-12-05', 'Sonny Soon', ?, ?, ?)`
+        )
+        .run(channelId, nowIso, nowIso).lastInsertRowid
+    );
+    mgr.db
+      .prepare(`INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 2)`)
+      .run(farOrderId, itemId);
+    mgr.db
+      .prepare(`INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 2)`)
+      .run(soonOrderId, itemId);
+
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => fixedNow,
+    });
+    const server = app.listen(0);
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      const farRes = await fetch(`http://127.0.0.1:${port}/api/orders/${farOrderId}/pre-approve`, {
+        method: 'POST',
+      });
+      expect(farRes.status).toBe(200);
+      const farBody = (await farRes.json()) as { message: string };
+      expect(farBody.message).toBe(
+        'Hi Farah, place your order by Sat, Dec 5 at 4:00 PM (Sat, Dec 5 at 4:00 PM; hold=Sat, Dec 5 at 4:00 PM; pickup cutoff=Mon, Dec 7 at 4:00 PM) for Tue, Dec 8.'
+      );
+
+      const soonRes = await fetch(`http://127.0.0.1:${port}/api/orders/${soonOrderId}/pre-approve`, {
+        method: 'POST',
+      });
+      expect(soonRes.status).toBe(200);
+      const soonBody = (await soonRes.json()) as { message: string };
+      expect(soonBody.message).toBe(
+        'Hi Sonny, place your order by Fri, Dec 4 at 4:00 PM (Fri, Dec 4 at 4:00 PM; hold=Fri, Dec 4 at 4:00 PM; pickup cutoff=Fri, Dec 4 at 4:00 PM) for Sat, Dec 5.'
+      );
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
+
   it('writes clean rollback-journal backups with zero WAL/SHM sidecars and restores both direct and previewed snapshots with live item/order counts', async () => {
     const Database = (await import('better-sqlite3')).default;
     const { createExpressApp } = await import('../../src/server/app');

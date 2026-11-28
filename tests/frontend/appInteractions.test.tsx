@@ -3184,26 +3184,37 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       expect(screen.queryByTestId('overdue-banner')).not.toBeInTheDocument();
     });
 
-    // Navigate to Settings -> Message Templates and insert hold cutoff variables
+    // Navigate to Settings -> Message Templates and insert combined Deadline + Hold cutoff variables
     await user.click(screen.getByTestId('nav-settings'));
     await user.click(await screen.findByTestId('settings-tab-templates'));
-    await user.click(await screen.findByTestId('template-var-hold_cutoff'));
+    await user.click(await screen.findByTestId('template-var-place_order_by'));
+    await user.click(screen.getByTestId('template-var-place_order_by_date'));
+    await user.click(screen.getByTestId('template-var-place_order_by_time'));
+    await user.click(screen.getByTestId('template-var-hold_cutoff'));
     await user.click(screen.getByTestId('template-var-hold_cutoff_by'));
     await user.click(screen.getByTestId('template-var-hold_cutoff_date'));
 
     expect(screen.getByTestId('settings-template-textarea')).toHaveValue(
-      'Hi {{first_name}}! {{hold_cutoff}} {{hold_cutoff_by}} {{hold_cutoff_date}}'
+      'Hi {{first_name}}! {{place_order_by}} {{place_order_by_date}} {{place_order_by_time}} {{hold_cutoff}} {{hold_cutoff_by}} {{hold_cutoff_date}}'
     );
+    // 48h hold from Wed Nov 25 2:00 PM aligns to the 4:00 PM cutoff rule -> Fri, Nov 27 at 4:00 PM
     expect(screen.getByTestId('settings-template-preview')).toHaveTextContent(
-      'Hi Alex! 48 hours Fri, Nov 27 at 2:00 PM Fri, Nov 27'
+      'Hi Alex! Fri, Nov 27 at 4:00 PM Fri, Nov 27 4:00 PM 48 hours Fri, Nov 27 at 4:00 PM Fri, Nov 27'
     );
 
-    // Changing Hold Cutoff Hours to 24 updates the live sample preview immediately
+    // Changing Hold Cutoff Hours to 24 updates the combined deadline immediately (Thu Nov 26 aligned to 4:00 PM cutoff)
     const holdInput = screen.getByTestId('settings-hold-hours-input');
     await user.clear(holdInput);
     await user.type(holdInput, '24');
     expect(screen.getByTestId('settings-template-preview')).toHaveTextContent(
-      'Hi Alex! 24 hours Thu, Nov 26 at 2:00 PM Thu, Nov 26'
+      'Hi Alex! Thu, Nov 26 at 4:00 PM Thu, Nov 26 4:00 PM 24 hours Thu, Nov 26 at 4:00 PM Thu, Nov 26'
+    );
+
+    // Changing Hold Cutoff Hours to 72 caps the combined deadline at the pickup date's Public Order Cutoff (Fri, Nov 27 at 4:00 PM)
+    await user.clear(holdInput);
+    await user.type(holdInput, '72');
+    expect(screen.getByTestId('settings-template-preview')).toHaveTextContent(
+      'Hi Alex! Fri, Nov 27 at 4:00 PM Fri, Nov 27 4:00 PM 72 hours Fri, Nov 27 at 4:00 PM Fri, Nov 27'
     );
 
     // Public Order Cutoff variables reflect the configured Availability Snippet cutoff rule (1 day before at 4:00 PM)
@@ -3211,10 +3222,10 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     await user.click(screen.getByTestId('template-var-order_cutoff_date'));
     await user.click(screen.getByTestId('template-var-order_cutoff_time'));
     expect(screen.getByTestId('settings-template-textarea')).toHaveValue(
-      'Hi {{first_name}}! {{hold_cutoff}} {{hold_cutoff_by}} {{hold_cutoff_date}} {{order_cutoff}} {{order_cutoff_date}} {{order_cutoff_time}}'
+      'Hi {{first_name}}! {{place_order_by}} {{place_order_by_date}} {{place_order_by_time}} {{hold_cutoff}} {{hold_cutoff_by}} {{hold_cutoff_date}} {{order_cutoff}} {{order_cutoff_date}} {{order_cutoff_time}}'
     );
     expect(screen.getByTestId('settings-template-preview')).toHaveTextContent(
-      'Hi Alex! 24 hours Thu, Nov 26 at 2:00 PM Thu, Nov 26 Fri, Nov 27 at 4:00 PM Fri, Nov 27 4:00 PM'
+      'Hi Alex! Fri, Nov 27 at 4:00 PM Fri, Nov 27 4:00 PM 72 hours Fri, Nov 27 at 4:00 PM Fri, Nov 27 Fri, Nov 27 at 4:00 PM Fri, Nov 27 4:00 PM'
     );
   });
 
