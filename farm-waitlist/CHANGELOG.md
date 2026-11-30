@@ -2,6 +2,12 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-11-30 08:25
+
+### Added
+
+- **Click Blank Calendar Day to Quick-Add Order**: clicking any open/blank space inside a calendar day cell now opens the **Quick Add Manual Order** modal automatically set to **Slot on Date** with that exact date pre-filled (and defaults to an active pickup channel open on that day), while clicking the day header still opens the Day Detail Drawer and clicking an order chip still opens the Order Detail Drawer.
+
 ## 2026-11-28 10:45
 
 ### Added

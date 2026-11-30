@@ -44,6 +44,7 @@ export default function App() {
     mode: 'replace' | 'merge';
   } | null>(null);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [quickAddInitialDate, setQuickAddInitialDate] = useState<string | null>(null);
   const [preApprovalState, setPreApprovalState] = useState<{
     open: boolean;
     order: OrderRecord | null;
@@ -253,6 +254,7 @@ export default function App() {
       setSelectedDayDate(null);
       setSelectedOrderId(null);
       setQuickAddOpen(false);
+      setQuickAddInitialDate(null);
       await refreshWorkspace();
       setActiveTab('calendar');
       showToast(`Previewing ${filename} in read-only mode — no changes can be made.`);
@@ -459,7 +461,10 @@ export default function App() {
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           onQuickAdd={() => {
-            if (!isBackupPreviewActive) setQuickAddOpen(true);
+            if (!isBackupPreviewActive) {
+              setQuickAddInitialDate(null);
+              setQuickAddOpen(true);
+            }
           }}
           readOnly={isBackupPreviewActive}
         />
@@ -495,6 +500,11 @@ export default function App() {
                 setFocusedItemId(id);
               }}
               onSelectDay={(day) => setSelectedDayDate(day.date)}
+              onQuickAddForDate={(date) => {
+                if (isBackupPreviewActive) return;
+                setQuickAddInitialDate(date);
+                setQuickAddOpen(true);
+              }}
               onSelectOrder={(order) => setSelectedOrderId(order.id)}
               onDropOrderOnDate={async (orderId, date) => {
                 await handleSlotOrder(orderId, date, false);
@@ -851,10 +861,14 @@ export default function App() {
           <QuickAddOrderModal
             open={quickAddOpen}
             today={workspace.today}
+            initialDate={quickAddInitialDate}
             items={workspace.items}
             channels={workspace.channels}
             odooConfigured={workspace.odooStatus.configured}
-            onClose={() => setQuickAddOpen(false)}
+            onClose={() => {
+              setQuickAddOpen(false);
+              setQuickAddInitialDate(null);
+            }}
             onSubmit={async (payload) => {
               await api.createOrder(payload);
               await refreshWorkspace();

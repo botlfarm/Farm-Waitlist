@@ -3729,6 +3729,97 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       'standard, large eggs, pasture eggs'
     );
   });
+
+  it('opens Quick Add Order modal pre-filled with the clicked date when clicking blank space on a calendar day, without interfering with order chips or day headers', async () => {
+    const user = userEvent.setup();
+    const ws = makeBaseWorkspace({
+      channels: [
+        {
+          id: 1,
+          name: 'Saturday Market',
+          allowedWeekdays: [6],
+          specificDates: [],
+          colorToken: 'amber',
+          isActive: true,
+          sortOrder: 0,
+        },
+        {
+          id: 2,
+          name: 'Farm Store',
+          allowedWeekdays: [1, 2, 3, 4, 5, 6, 7],
+          specificDates: [],
+          colorToken: 'sky',
+          isActive: true,
+          sortOrder: 1,
+        },
+      ],
+    });
+    const createdOrders: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input === './api/orders' && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          createdOrders.push(body);
+          return new Response(JSON.stringify({ id: 99, ...body }), { status: 201 });
+        }
+        if (input.startsWith('./api/orders/')) {
+          return new Response(JSON.stringify({ order: ws.orders[0], chatter: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    render(<App />);
+    expect(await screen.findByTestId('calendar-grid')).toBeInTheDocument();
+
+    // 1. Clicking an existing order chip opens Order Detail Drawer, NOT Quick Add
+    await user.click(screen.getByTestId('order-chip-10'));
+    expect(await screen.findByTestId('order-detail-drawer')).toBeInTheDocument();
+    expect(screen.queryByTestId('quick-add-modal')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('close-order-drawer-btn'));
+
+    // 2. Clicking the day header opens Day Detail Drawer, NOT Quick Add
+    await user.click(screen.getByTestId('day-header-2026-11-24'));
+    expect(await screen.findByTestId('day-detail-drawer')).toBeInTheDocument();
+    expect(screen.queryByTestId('quick-add-modal')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('close-day-drawer-btn'));
+
+    // 3. Clicking the blank body area of Tue, Nov 24 opens Quick Add pre-filled with 2026-11-24,
+    //    "Slot on Date" mode, and prefers Farm Store (active on Tue) over Saturday Market
+    await user.click(screen.getByTestId('calendar-day-body-2026-11-24'));
+    expect(await screen.findByTestId('quick-add-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('quick-add-date-input')).toHaveValue('2026-11-24');
+    expect(screen.getByTestId('quick-add-channel-select')).toHaveValue('2');
+    expect(screen.getByTestId('quick-add-submit-btn')).toHaveTextContent('Add & Slot on Date');
+
+    await user.type(screen.getByTestId('quick-add-customer-input'), 'Blank Click Bella');
+    await user.click(screen.getByTestId('quick-add-submit-btn'));
+
+    await waitFor(() => {
+      expect(createdOrders).toHaveLength(1);
+      expect(createdOrders[0]).toMatchObject({
+        customerName: 'Blank Click Bella',
+        timingType: 'specific_date',
+        requestedDate: '2026-11-24',
+        pickupChannelId: 2,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-add-modal')).not.toBeInTheDocument();
+    });
+
+    // 4. Opening Quick Add from the top header button resets back to ASAP Queue with an empty date
+    await user.click(screen.getByTestId('quick-add-order-btn'));
+    expect(await screen.findByTestId('quick-add-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('quick-add-date-input')).toHaveValue('');
+    expect(screen.getByTestId('quick-add-submit-btn')).toHaveTextContent('Add to Waitlist Queue');
+  });
 });
 
 

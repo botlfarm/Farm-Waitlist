@@ -63,6 +63,7 @@ interface CalendarWorkspaceProps {
   focusedItemId: number | 'all';
   onChangeFocusedItem: (id: number | 'all') => void;
   onSelectDay: (day: CalendarDayProjection) => void;
+  onQuickAddForDate?: (date: string) => void;
   onSelectOrder: (order: OrderRecord) => void;
   onDropOrderOnDate: (orderId: number, date: string) => Promise<void>;
   onSyncNow: () => Promise<void>;
@@ -150,6 +151,7 @@ export function CalendarWorkspace({
   focusedItemId,
   onChangeFocusedItem,
   onSelectDay,
+  onQuickAddForDate,
   onSelectOrder,
   onDropOrderOnDate,
   onSyncNow,
@@ -1928,11 +1930,36 @@ export function CalendarWorkspace({
                             )}
                           </button>
 
-                          {/* Slotted Order Chips */}
-                          <div className="flex-1 space-y-1.5 p-2.5 md:p-2">
+                          {/* Slotted Order Chips (clicking blank space opens Quick Add for this day) */}
+                          <div
+                            data-testid={`calendar-day-body-${day.date}`}
+                            onClick={(e) => {
+                              if (readOnly || !onQuickAddForDate || draggingOrderId !== null) return;
+                              if (
+                                (e.target as HTMLElement).closest(
+                                  'button, a, input, select, textarea'
+                                )
+                              ) {
+                                return;
+                              }
+                              onQuickAddForDate(day.date);
+                            }}
+                            title={
+                              !readOnly && onQuickAddForDate
+                                ? `Click blank space to add a new order for ${formatShortCalendarDate(day.date)}`
+                                : undefined
+                            }
+                            className={`group/daybody flex flex-1 flex-col gap-1.5 p-2.5 md:p-2 ${
+                              !readOnly && onQuickAddForDate
+                                ? 'cursor-pointer hover:bg-[#1A242E]/45'
+                                : ''
+                            }`}
+                          >
                             {dayOrders.length === 0 && !showPreviewChipHere && (
                               <p className="py-1 text-[11px] text-[#6E7681] md:hidden">
-                                No slotted orders
+                                {!readOnly && onQuickAddForDate
+                                  ? 'No slotted orders — tap to add'
+                                  : 'No slotted orders'}
                               </p>
                             )}
                             {showPreviewChipHere && draggedOrder && (
@@ -1993,7 +2020,10 @@ export function CalendarWorkspace({
                                   data-testid={`order-chip-${order.id}`}
                                   onDragStart={(e) => handleDragStart(e, order.id)}
                                   onDragEnd={handleDragEnd}
-                                  onClick={() => onSelectOrder(order)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectOrder(order);
+                                  }}
                                   className={`w-full rounded border px-2.5 py-2 text-left transition-[transform,opacity,background-color,border-color,box-shadow] duration-200 ease-out hover:border-[#38BDF8] hover:bg-[#1E2730] md:px-2 md:py-1.5 ${
                                     readOnly || order.isLocked
                                       ? 'cursor-pointer'
@@ -2048,6 +2078,11 @@ export function CalendarWorkspace({
                                 </button>
                               );
                             })}
+                            {!readOnly && onQuickAddForDate && !showPreviewChipHere && (
+                              <div className="pointer-events-none mt-auto hidden pt-1 text-center text-[10px] font-medium text-[#6E7681] opacity-0 transition-opacity group-hover/daybody:opacity-100 md:block">
+                                + Add order
+                              </div>
+                            )}
                           </div>
                         </div>
                       );

@@ -1,11 +1,14 @@
 import { Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { isChannelActiveOnDate } from '../shared/supplyEngine';
+import { getIsoWeekday } from '../shared/timezone';
 import type { OrderItemLine, OrderTimingType, PickupChannel, TrackedItem } from '../shared/types';
 import { CustomerAutocompleteInput } from './CustomerAutocompleteInput';
 
 interface QuickAddOrderModalProps {
   open: boolean;
   today: string;
+  initialDate?: string | null;
   items: TrackedItem[];
   channels: PickupChannel[];
   odooConfigured?: boolean;
@@ -26,6 +29,7 @@ interface QuickAddOrderModalProps {
 export function QuickAddOrderModal({
   open,
   today,
+  initialDate = null,
   items,
   channels,
   odooConfigured = false,
@@ -47,17 +51,24 @@ export function QuickAddOrderModal({
 
   useEffect(() => {
     if (!open) return;
+    const prefilledDate = initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate) ? initialDate : null;
     setCustomerName('');
     setCustomerPhone('');
     setCustomerEmail('');
-    setTimingType('asap');
-    setRequestedDate('');
-    setPickupChannelId(channels.find((c) => c.isActive)?.id ? String(channels.find((c) => c.isActive)!.id) : '');
+    setTimingType(prefilledDate ? 'specific_date' : 'asap');
+    setRequestedDate(prefilledDate ?? '');
+    const activeChannels = channels.filter((c) => c.isActive);
+    const preferredChannel = prefilledDate
+      ? activeChannels.find((c) =>
+          isChannelActiveOnDate(c, prefilledDate, getIsoWeekday(prefilledDate))
+        ) ?? activeChannels[0]
+      : activeChannels[0];
+    setPickupChannelId(preferredChannel ? String(preferredChannel.id) : '');
     setNotes('');
     setError(null);
     setWeekdayWarning(null);
     setLines(activeItems[0] ? [{ trackedItemId: activeItems[0].id, qtyText: '1' }] : []);
-  }, [open, today]);
+  }, [open, today, initialDate]);
 
   if (!open) return null;
 
