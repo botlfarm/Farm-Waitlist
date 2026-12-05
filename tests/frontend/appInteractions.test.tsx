@@ -825,21 +825,44 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     expect(screen.getByTestId('copy-pre-approval-btn')).toHaveTextContent('Copy Message');
   });
 
-  it('displays the simple Order List view with dates, per-item quantities, totals, filters, and opens OrderDetailDrawer on row click', async () => {
+  it('displays the simple Order List view with dates, per-item quantities, totals, multi-select status and channel filters, and opens OrderDetailDrawer on row click', async () => {
     const ws = makeBaseWorkspace();
-    ws.orders.push({
-      ...ws.orders[0],
-      id: 12,
-      status: 'confirmed',
-      slottedDate: '2026-11-24',
-      customerName: 'Sam Pullet',
-      odooQuotationId: null,
-      odooQuotationName: null,
-      items: [
-        { trackedItemId: 1, quantity: 4 },
-        { trackedItemId: 2, quantity: 3 },
-      ],
+    ws.channels.push({
+      id: 2,
+      name: 'Saturday Market',
+      allowedWeekdays: [6],
+      specificDates: [],
+      colorToken: 'amber',
+      isActive: true,
+      sortOrder: 1,
     });
+    ws.orders.push(
+      {
+        ...ws.orders[0],
+        id: 12,
+        status: 'confirmed',
+        slottedDate: '2026-11-24',
+        pickupChannelId: 2,
+        customerName: 'Sam Pullet',
+        odooQuotationId: null,
+        odooQuotationName: null,
+        items: [
+          { trackedItemId: 1, quantity: 4 },
+          { trackedItemId: 2, quantity: 3 },
+        ],
+      },
+      {
+        ...ws.orders[0],
+        id: 13,
+        status: 'pre_approved',
+        slottedDate: '2026-11-24',
+        pickupChannelId: null,
+        customerName: 'Una Unassigned',
+        odooQuotationId: null,
+        odooQuotationName: null,
+        items: [{ trackedItemId: 1, quantity: 1 }],
+      }
+    );
 
     vi.stubGlobal(
       'fetch',
@@ -857,21 +880,57 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     await user.click(await screen.findByTestId('nav-orders'));
     expect(await screen.findByTestId('order-list-view')).toBeInTheDocument();
 
-    // Summary totals across all 3 orders: Standard Eggs = 2 + 3 + 4 = 9 dozens, Pullet Eggs = 3 dozens
-    expect(screen.getByTestId('order-list-total-item-1')).toHaveTextContent('9 dozens');
+    // Summary totals across all 4 orders: Standard Eggs = 2 + 3 + 4 + 1 = 10 dozens, Pullet Eggs = 3 dozens
+    expect(screen.getByTestId('order-list-total-item-1')).toHaveTextContent('10 dozens');
     expect(screen.getByTestId('order-list-total-item-2')).toHaveTextContent('3 dozens');
 
-    // Table rows exist for all 3 orders
+    // Table rows exist for all 4 orders
     expect(screen.getByTestId('order-list-row-10')).toHaveTextContent('Clara Farmer');
     expect(screen.getByTestId('order-list-row-11')).toHaveTextContent('Waitlist Walt');
     expect(screen.getByTestId('order-list-row-12')).toHaveTextContent('Sam Pullet');
+    expect(screen.getByTestId('order-list-row-13')).toHaveTextContent('Una Unassigned');
 
-    // Filter by Confirmed -> only Sam Pullet remains (4 Standard, 3 Pullet)
-    await user.selectOptions(screen.getByTestId('order-list-status-filter'), 'confirmed');
+    // Multi-select Status filter: select Confirmed, then also select Pre-Approved
+    await user.click(screen.getByTestId('order-list-status-filter'));
+    await user.click(screen.getByTestId('order-list-status-option-confirmed'));
+    expect(screen.getByTestId('order-list-status-filter')).toHaveTextContent('Confirmed');
     expect(screen.queryByTestId('order-list-row-10')).not.toBeInTheDocument();
     expect(screen.getByTestId('order-list-row-12')).toHaveTextContent('Sam Pullet');
     expect(screen.getByTestId('order-list-total-item-1')).toHaveTextContent('4 dozens');
     expect(screen.getByTestId('order-list-total-item-2')).toHaveTextContent('3 dozens');
+
+    await user.click(screen.getByTestId('order-list-status-option-pre_approved'));
+    expect(screen.getByTestId('order-list-status-filter')).toHaveTextContent('2 Statuses');
+    expect(screen.getByTestId('order-list-row-12')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-13')).toBeInTheDocument();
+    expect(screen.queryByTestId('order-list-row-10')).not.toBeInTheDocument();
+    expect(screen.getByTestId('order-list-total-item-1')).toHaveTextContent('5 dozens');
+
+    // Multi-select Channel filter: combine Saturday Market (id=2) and Unassigned Channel
+    await user.click(screen.getByTestId('order-list-channel-filter'));
+    await user.click(screen.getByTestId('order-list-channel-option-2'));
+    expect(screen.getByTestId('order-list-channel-filter')).toHaveTextContent('Saturday Market');
+    expect(screen.getByTestId('order-list-row-12')).toBeInTheDocument();
+    expect(screen.queryByTestId('order-list-row-13')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('order-list-channel-option-unassigned'));
+    expect(screen.getByTestId('order-list-channel-filter')).toHaveTextContent('2 Channels');
+    expect(screen.getByTestId('order-list-row-12')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-13')).toBeInTheDocument();
+
+    // Remove the Pre-Approved chip directly from the active filters bar -> only Sam Pullet remains
+    await user.click(screen.getByTestId('order-list-active-status-pre_approved'));
+    expect(screen.queryByTestId('order-list-row-13')).not.toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-12')).toBeInTheDocument();
+
+    // Clicking Clear filters restores all 4 orders and resets trigger labels
+    await user.click(screen.getByTestId('order-list-clear-filters-btn'));
+    expect(screen.getByTestId('order-list-status-filter')).toHaveTextContent('All Statuses');
+    expect(screen.getByTestId('order-list-channel-filter')).toHaveTextContent('All Channels');
+    expect(screen.getByTestId('order-list-row-10')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-11')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-12')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-13')).toBeInTheDocument();
 
     // Clicking a row opens the OrderDetailDrawer for that order
     await user.click(screen.getByTestId('order-list-row-12'));

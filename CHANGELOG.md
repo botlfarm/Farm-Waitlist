@@ -2,6 +2,12 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-03 10:05
+
+### Changed
+
+- **Multi-Select Status & Channel Filters on Orders Page**: upgraded the **Statuses** and **Channels** filters on the **Orders** page to multi-select checkbox dropdowns so you can combine any set of statuses and pickup channels (including Unassigned Channel) at once, with removable active filter chips and a one-click **Clear filters** button.
+
 ## 2026-11-30 08:25
 
 ### Added

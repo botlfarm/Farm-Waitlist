@@ -1,5 +1,5 @@
-import { Check, Copy, Lock, Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { Check, ChevronDown, Copy, Lock, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/api';
 import {
   DEFAULT_TIMEZONE,
@@ -13,6 +13,7 @@ import {
 import type { OrderRecord, OrderStatus, PickupChannel, TrackedItem } from '../shared/types';
 
 type DateScope = 'upcoming' | 'week' | 'all' | 'unslotted';
+type FilterableOrderStatus = Exclude<OrderStatus, 'ignored'>;
 
 interface OrderListViewProps {
   today: string;
@@ -31,6 +32,13 @@ const STATUS_LABELS: Record<OrderStatus, string> = {
   waitlist: 'Waitlist',
   ignored: 'Ignored',
 };
+
+const FILTERABLE_STATUS_OPTIONS: Array<{ value: FilterableOrderStatus; label: string }> = [
+  { value: 'confirmed', label: 'Confirmed' },
+  { value: 'pre_approved', label: 'Pre-Approved' },
+  { value: 'slotted', label: 'Slotted' },
+  { value: 'waitlist', label: 'Waitlist' },
+];
 
 function formatQty(value: number): string {
   if (!Number.isFinite(value)) return '0';
@@ -52,6 +60,157 @@ function getStatusClasses(status: OrderStatus): string {
   }
 }
 
+interface MultiSelectOption {
+  value: string;
+  label: string;
+}
+
+function MultiSelectFilterDropdown({
+  testId,
+  optionTestIdPrefix,
+  ariaLabel,
+  allLabel,
+  pluralNoun,
+  options,
+  selected,
+  open,
+  onToggleOpen,
+  onClose,
+  onToggleValue,
+  onClear,
+}: {
+  testId: string;
+  optionTestIdPrefix: string;
+  ariaLabel: string;
+  allLabel: string;
+  pluralNoun: string;
+  options: MultiSelectOption[];
+  selected: string[];
+  open: boolean;
+  onToggleOpen: () => void;
+  onClose: () => void;
+  onToggleValue: (value: string) => void;
+  onClear: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose]);
+
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+
+  const buttonLabel = useMemo(() => {
+    if (selected.length === 0) return allLabel;
+    if (selected.length === 1) {
+      return options.find((opt) => opt.value === selected[0])?.label ?? `1 ${pluralNoun}`;
+    }
+    return `${selected.length} ${pluralNoun}`;
+  }, [selected, options, allLabel, pluralNoun]);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        data-testid={testId}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={onToggleOpen}
+        className={`inline-flex min-h-[36px] w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors focus:border-[#38BDF8] focus:outline-none lg:min-w-[152px] ${
+          selected.length > 0
+            ? 'border-[#38BDF8]/80 bg-[#0EA5E9]/15 text-[#F0F6FC]'
+            : 'border-[#283340] bg-[#0F1419] text-[#F0F6FC] hover:border-[#3B4958]'
+        }`}
+      >
+        <span className="truncate">{buttonLabel}</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-[#8B949E] transition-transform ${
+            open ? 'rotate-180 text-[#38BDF8]' : ''
+          }`}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-multiselectable="true"
+          aria-label={ariaLabel}
+          data-testid={`${testId}-menu`}
+          className="absolute right-0 z-30 mt-1.5 w-full min-w-[220px] rounded-md border border-[#283340] bg-[#161D24] p-1.5 shadow-xl lg:w-56"
+        >
+          <div className="mb-1 flex items-center justify-between border-b border-[#283340]/80 px-2 py-1">
+            <button
+              type="button"
+              data-testid={`${testId}-select-all`}
+              onClick={onClear}
+              className={`text-[11px] font-medium transition-colors ${
+                selected.length === 0
+                  ? 'text-[#38BDF8]'
+                  : 'text-[#8B949E] hover:text-[#F0F6FC]'
+              }`}
+            >
+              {allLabel}
+            </button>
+            {selected.length > 0 && (
+              <button
+                type="button"
+                data-testid={`${testId}-clear`}
+                onClick={onClear}
+                className="text-[11px] font-medium text-[#38BDF8] hover:underline"
+              >
+                Clear ({selected.length})
+              </button>
+            )}
+          </div>
+
+          <div className="max-h-60 space-y-0.5 overflow-y-auto">
+            {options.map((opt) => {
+              const checked = selectedSet.has(opt.value);
+              return (
+                <label
+                  key={opt.value}
+                  data-testid={`${optionTestIdPrefix}-${opt.value}`}
+                  className={`flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors ${
+                    checked
+                      ? 'bg-[#0EA5E9]/15 text-[#F0F6FC]'
+                      : 'text-[#C9D1D9] hover:bg-[#1E2730]'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onToggleValue(opt.value)}
+                    className="h-3.5 w-3.5 rounded border-[#283340] bg-[#0F1419] accent-[#0EA5E9]"
+                  />
+                  <span className="truncate">{opt.label}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function OrderListView({
   today,
   timezone = DEFAULT_TIMEZONE,
@@ -62,8 +221,9 @@ export function OrderListView({
   onToast,
 }: OrderListViewProps) {
   const [scope, setScope] = useState<DateScope>('upcoming');
-  const [statusFilter, setStatusFilter] = useState<'all' | Exclude<OrderStatus, 'ignored'>>('all');
-  const [channelFilter, setChannelFilter] = useState<string>('all');
+  const [selectedStatuses, setSelectedStatuses] = useState<FilterableOrderStatus[]>([]);
+  const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
+  const [openFilterMenu, setOpenFilterMenu] = useState<'status' | 'channel' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -71,6 +231,29 @@ export function OrderListView({
   const itemById = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
   const channelById = useMemo(() => new Map(channels.map((c) => [c.id, c])), [channels]);
   const activeItemIds = useMemo(() => new Set(activeItems.map((i) => i.id)), [activeItems]);
+
+  const channelOptions = useMemo<MultiSelectOption[]>(
+    () => [
+      ...channels
+        .filter((c) => c.isActive)
+        .map((c) => ({ value: String(c.id), label: c.name })),
+      { value: 'unassigned', label: 'Unassigned Channel' },
+    ],
+    [channels]
+  );
+
+  const toggleStatusFilter = (value: string) => {
+    const status = value as FilterableOrderStatus;
+    setSelectedStatuses((prev) =>
+      prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status]
+    );
+  };
+
+  const toggleChannelFilter = (value: string) => {
+    setSelectedChannels((prev) =>
+      prev.includes(value) ? prev.filter((c) => c !== value) : [...prev, value]
+    );
+  };
 
   const weekStart = useMemo(() => getMondayOfWeek(today), [today]);
   const weekEnd = useMemo(() => addDays(weekStart, 6), [weekStart]);
@@ -81,14 +264,17 @@ export function OrderListView({
     const matches = orders.filter((order) => {
       if (order.status === 'ignored') return false;
 
-      if (statusFilter !== 'all' && order.status !== statusFilter) {
+      if (
+        selectedStatuses.length > 0 &&
+        !selectedStatuses.includes(order.status as FilterableOrderStatus)
+      ) {
         return false;
       }
 
-      if (channelFilter !== 'all') {
-        if (channelFilter === 'unassigned') {
-          if (order.pickupChannelId !== null) return false;
-        } else if (String(order.pickupChannelId ?? '') !== channelFilter) {
+      if (selectedChannels.length > 0) {
+        const channelKey =
+          order.pickupChannelId === null ? 'unassigned' : String(order.pickupChannelId);
+        if (!selectedChannels.includes(channelKey)) {
           return false;
         }
       }
@@ -142,7 +328,18 @@ export function OrderListView({
       // Both unslotted: follow waitlist priority order & arrival date (oldest first)
       return compareWaitlistOrders(a, b, timezone);
     });
-  }, [orders, statusFilter, channelFilter, scope, today, timezone, weekStart, weekEnd, searchQuery, channelById]);
+  }, [
+    orders,
+    selectedStatuses,
+    selectedChannels,
+    scope,
+    today,
+    timezone,
+    weekStart,
+    weekEnd,
+    searchQuery,
+    channelById,
+  ]);
 
   const totalsByItem = useMemo(() => {
     const totals = new Map<number, number>();
@@ -315,41 +512,92 @@ export function OrderListView({
               />
             </div>
 
-            <select
-              data-testid="order-list-status-filter"
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) =>
-                setStatusFilter(e.target.value as 'all' | Exclude<OrderStatus, 'ignored'>)
+            <MultiSelectFilterDropdown
+              testId="order-list-status-filter"
+              optionTestIdPrefix="order-list-status-option"
+              ariaLabel="Filter by statuses"
+              allLabel="All Statuses"
+              pluralNoun="Statuses"
+              options={FILTERABLE_STATUS_OPTIONS}
+              selected={selectedStatuses}
+              open={openFilterMenu === 'status'}
+              onToggleOpen={() =>
+                setOpenFilterMenu((curr) => (curr === 'status' ? null : 'status'))
               }
-              className="min-h-[36px] rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 text-xs text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
-            >
-              <option value="all">All Statuses</option>
-              <option value="confirmed">Confirmed</option>
-              <option value="pre_approved">Pre-Approved</option>
-              <option value="slotted">Slotted</option>
-              <option value="waitlist">Waitlist</option>
-            </select>
+              onClose={() => setOpenFilterMenu((curr) => (curr === 'status' ? null : curr))}
+              onToggleValue={toggleStatusFilter}
+              onClear={() => setSelectedStatuses([])}
+            />
 
-            <select
-              data-testid="order-list-channel-filter"
-              aria-label="Filter by pickup channel"
-              value={channelFilter}
-              onChange={(e) => setChannelFilter(e.target.value)}
-              className="min-h-[36px] rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 text-xs text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
-            >
-              <option value="all">All Channels</option>
-              {channels
-                .filter((c) => c.isActive)
-                .map((c) => (
-                  <option key={c.id} value={String(c.id)}>
-                    {c.name}
-                  </option>
-                ))}
-              <option value="unassigned">Unassigned Channel</option>
-            </select>
+            <MultiSelectFilterDropdown
+              testId="order-list-channel-filter"
+              optionTestIdPrefix="order-list-channel-option"
+              ariaLabel="Filter by pickup channels"
+              allLabel="All Channels"
+              pluralNoun="Channels"
+              options={channelOptions}
+              selected={selectedChannels}
+              open={openFilterMenu === 'channel'}
+              onToggleOpen={() =>
+                setOpenFilterMenu((curr) => (curr === 'channel' ? null : 'channel'))
+              }
+              onClose={() => setOpenFilterMenu((curr) => (curr === 'channel' ? null : curr))}
+              onToggleValue={toggleChannelFilter}
+              onClear={() => setSelectedChannels([])}
+            />
           </div>
         </div>
+
+        {/* Active Multi-Select Filter Chips */}
+        {(selectedStatuses.length > 0 || selectedChannels.length > 0) && (
+          <div
+            data-testid="order-list-active-filters"
+            className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[#283340]/60 pt-2.5 text-[11px]"
+          >
+            {selectedStatuses.map((status) => (
+              <button
+                key={`status-${status}`}
+                type="button"
+                data-testid={`order-list-active-status-${status}`}
+                onClick={() => toggleStatusFilter(status)}
+                className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/50 bg-[#0EA5E9]/15 px-2 py-0.5 font-medium text-[#E6EDF3] hover:border-[#38BDF8]"
+                title={`Remove ${STATUS_LABELS[status]} filter`}
+              >
+                <span>{STATUS_LABELS[status]}</span>
+                <X className="h-3 w-3 text-[#8B949E]" aria-hidden="true" />
+              </button>
+            ))}
+            {selectedChannels.map((channelKey) => {
+              const label =
+                channelOptions.find((opt) => opt.value === channelKey)?.label ??
+                (channelKey === 'unassigned' ? 'Unassigned Channel' : `Channel #${channelKey}`);
+              return (
+                <button
+                  key={`channel-${channelKey}`}
+                  type="button"
+                  data-testid={`order-list-active-channel-${channelKey}`}
+                  onClick={() => toggleChannelFilter(channelKey)}
+                  className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/50 bg-[#0EA5E9]/15 px-2 py-0.5 font-medium text-[#E6EDF3] hover:border-[#38BDF8]"
+                  title={`Remove ${label} filter`}
+                >
+                  <span>{label}</span>
+                  <X className="h-3 w-3 text-[#8B949E]" aria-hidden="true" />
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              data-testid="order-list-clear-filters-btn"
+              onClick={() => {
+                setSelectedStatuses([]);
+                setSelectedChannels([]);
+              }}
+              className="ml-1 text-[11px] font-medium text-[#8B949E] hover:text-[#38BDF8]"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
 
         {/* Summary Totals Bar */}
         <div
