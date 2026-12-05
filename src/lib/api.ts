@@ -326,6 +326,9 @@ export const api = {
       notes: string | null;
       items: OrderItemLine[];
       clearOdooUpdatedFlag: boolean;
+      customHoldHours: number | null;
+      holdUntil: string | null;
+      holdUntilDate: string | null;
     }>
   ) =>
     requestJson<OrderRecord>(`./api/orders/${id}`, {
@@ -345,13 +348,30 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  preApproveOrder: (id: number) =>
+  preApproveOrder: (
+    id: number,
+    options?: {
+      customHoldHours?: number | null;
+      holdUntilDate?: string | null;
+      holdUntil?: string | null;
+    }
+  ) =>
     requestJson<{ order: OrderRecord; message: string; selectedTemplateId?: string | null }>(
       `./api/orders/${id}/pre-approve`,
       {
         method: 'POST',
+        ...(options ? { body: JSON.stringify(options) } : {}),
       }
     ),
+
+  extendOrderHold: (
+    id: number,
+    payload: { addHours?: number; untilDate?: string }
+  ) =>
+    requestJson<{ order: OrderRecord; holdUntil: string }>(`./api/orders/${id}/extend-hold`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   bumpOrder: (id: number, date?: string) =>
     requestJson<{ order: OrderRecord; previousDate: string | null; bumpedToDate: string }>(

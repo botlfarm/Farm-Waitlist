@@ -2,6 +2,13 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-05 08:50
+
+### Added
+
+- **Extend Expired Holds from Needs Attention Banner & Order Drawer**: added an **Extend Hold** action directly on pre-approved orders in the **Needs Attention** banner and inside the **Order Detail Drawer** so you can extend a hold by additional hours (`+24h`, `+48h`, `+72h`, or any custom number of hours) or keep the hold active through a specific calendar date (all backed by 1-click Undo checkpoints).
+- **Per-Order Custom Hold Time Overrides**: added a **Custom Hold Time** section in the **Order Detail Drawer** allowing individual orders to override the global default hold cutoff with a custom hour duration (`24h`, `48h`, `72h`, `96h`, `1 wk`, or custom hours) or an explicit hold-until date; overrides apply consistently across hold expiration checks, calendar chips, Needs Attention alerts, and generated pre-approval messages.
+
 ## 2026-12-03 10:05
 
 ### Changed

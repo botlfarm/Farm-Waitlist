@@ -41,14 +41,17 @@ import {
 } from '../shared/supplyEngine';
 import {
   ISO_WEEKDAY_LABELS,
+  addDays,
   compareWaitlistOrders,
   formatAgingBadge,
   formatDateNoYear,
+  formatLocalDateNoYear,
   formatLocalDateTime,
   formatShortCalendarDate,
   getAgingHoldHours,
   getIsoWeekday,
   getOrderArrivalInfo,
+  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   AvailabilityTier,
@@ -84,6 +87,10 @@ interface CalendarWorkspaceProps {
     mode: 'replace' | 'merge'
   ) => void;
   onConfirmOrder?: (orderId: number) => Promise<void>;
+  onExtendHold?: (
+    orderId: number,
+    payload: { addHours?: number; untilDate?: string }
+  ) => Promise<void>;
   onBumpOrder?: (orderId: number, targetDate?: string) => Promise<void>;
   onReleaseHold: (orderId: number) => Promise<void>;
   onRestoreIgnored: (orderId: number) => Promise<void>;
@@ -168,6 +175,7 @@ export function CalendarWorkspace({
   onReconcile,
   onOpenMergeReview,
   onConfirmOrder,
+  onExtendHold,
   onBumpOrder,
   onReleaseHold,
   onRestoreIgnored,
@@ -194,6 +202,10 @@ export function CalendarWorkspace({
   const [selectedReplacementByOrderId, setSelectedReplacementByOrderId] = useState<
     Record<number, number>
   >({});
+  const [extendingHoldOrderId, setExtendingHoldOrderId] = useState<number | null>(null);
+  const [extendCustomHours, setExtendCustomHours] = useState<string>('24');
+  const [extendUntilDate, setExtendUntilDate] = useState<string>('');
+  const [extendSubmitting, setExtendSubmitting] = useState(false);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
   const calendarScrollRef = useRef<HTMLDivElement | null>(null);
   const queueCardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -1106,13 +1118,17 @@ export function CalendarWorkspace({
         for (const order of workspace.overdueOrders) {
           if (seenIds.has(order.id)) continue;
           seenIds.add(order.id);
-          const aging =
-            order.status === 'pre_approved' ? getAgingHoldHours(order.preApprovedAt) : null;
+          const holdStatus = resolveOrderHoldStatus({
+            status: order.status,
+            preApprovedAt: order.preApprovedAt,
+            customHoldHours: order.customHoldHours,
+            holdUntil: order.holdUntil,
+            defaultHoldHours: holdThreshold,
+          });
           attentionOrders.push({
             order,
             isPastDate: true,
-            isHoldExpired:
-              expiredIdSet.has(order.id) || (aging !== null && aging >= holdThreshold),
+            isHoldExpired: expiredIdSet.has(order.id) || holdStatus.isExpired,
           });
         }
         for (const order of workspace.expiredHoldOrders ?? []) {
@@ -1127,6 +1143,30 @@ export function CalendarWorkspace({
 
         if (attentionOrders.length === 0) return null;
 
+        const handleOpenExtendPanel = (order: OrderRecord) => {
+          if (extendingHoldOrderId === order.id) {
+            setExtendingHoldOrderId(null);
+            return;
+          }
+          setExtendingHoldOrderId(order.id);
+          setExtendCustomHours('24');
+          setExtendUntilDate(addDays(workspace.today, 2));
+        };
+
+        const handleSubmitExtend = async (
+          orderId: number,
+          payload: { addHours?: number; untilDate?: string }
+        ) => {
+          if (!onExtendHold || readOnly || extendSubmitting) return;
+          setExtendSubmitting(true);
+          try {
+            await onExtendHold(orderId, payload);
+            setExtendingHoldOrderId(null);
+          } finally {
+            setExtendSubmitting(false);
+          }
+        };
+
         return (
           <div
             data-testid="overdue-banner"
@@ -1137,12 +1177,12 @@ export function CalendarWorkspace({
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#F87171]">
                   <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    Needs Attention ({attentionOrders.length}) — Confirm unconfirmed orders, bump
-                    forward, or release hold:
+                    Needs Attention ({attentionOrders.length}) — Confirm unconfirmed orders, extend
+                    hold, bump forward, or release hold:
                   </span>
                 </div>
                 <span className="text-[11px] text-[#FCA5A5]/80">
-                  Hold cutoff: {holdThreshold}h
+                  Default hold cutoff: {holdThreshold}h
                 </span>
               </div>
               <div className="flex flex-col gap-2">
@@ -1162,80 +1202,206 @@ export function CalendarWorkspace({
                       return `${formatQty(line.quantity)} ${item ? item.name : `#${line.trackedItemId}`}`;
                     })
                     .join(', ');
+                  const holdStatus = resolveOrderHoldStatus({
+                    status: order.status,
+                    preApprovedAt: order.preApprovedAt,
+                    customHoldHours: order.customHoldHours,
+                    holdUntil: order.holdUntil,
+                    defaultHoldHours: holdThreshold,
+                  });
+                  const holdExpiredLabel =
+                    holdStatus.hasExplicitHoldUntil && holdStatus.expiresAtIso
+                      ? `Extended hold (${formatLocalDateNoYear(new Date(holdStatus.expiresAtIso), workspace.settings.timezone)}) passed`
+                      : order.customHoldHours
+                        ? `Hold cutoff (${holdStatus.effectiveHoldHours}h custom) passed`
+                        : `Hold cutoff (${holdThreshold}h) passed`;
+                  const isExtendOpen = extendingHoldOrderId === order.id;
+                  const parsedCustomExtendHours = Number(extendCustomHours);
+                  const canApplyCustomHours =
+                    Number.isFinite(parsedCustomExtendHours) &&
+                    parsedCustomExtendHours >= 1 &&
+                    parsedCustomExtendHours <= 720;
 
                   return (
                     <div
                       key={order.id}
                       data-testid={`overdue-order-${order.id}`}
-                      className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-[#DC2626]/40 bg-[#0F1419] px-3 py-2 text-xs"
+                      className="flex flex-col gap-2 rounded-md border border-[#DC2626]/40 bg-[#0F1419] px-3 py-2 text-xs"
                     >
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <button
-                          type="button"
-                          onClick={() => onSelectOrder(order)}
-                          className="font-semibold text-[#F0F6FC] hover:text-[#38BDF8]"
-                        >
-                          {order.customerName}
-                        </button>
-                        {compactItems && (
-                          <span className="font-mono text-[11px] tabular-nums text-[#C9D1D9]">
-                            {compactItems}
-                          </span>
-                        )}
-                        {order.slottedDate && (
-                          <span className="text-[11px] text-[#8B949E]">
-                            Scheduled {formatDateNoYear(order.slottedDate)}
-                          </span>
-                        )}
-                        {isPastDate && (
-                          <span className="rounded bg-[#DC2626]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#F87171]">
-                            Past pickup date
-                          </span>
-                        )}
-                        {isHoldExpired && (
-                          <span className="rounded bg-[#D97706]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
-                            Hold cutoff ({holdThreshold}h) passed
-                          </span>
-                        )}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                          <button
+                            type="button"
+                            onClick={() => onSelectOrder(order)}
+                            className="font-semibold text-[#F0F6FC] hover:text-[#38BDF8]"
+                          >
+                            {order.customerName}
+                          </button>
+                          {compactItems && (
+                            <span className="font-mono text-[11px] tabular-nums text-[#C9D1D9]">
+                              {compactItems}
+                            </span>
+                          )}
+                          {order.slottedDate && (
+                            <span className="text-[11px] text-[#8B949E]">
+                              Scheduled {formatDateNoYear(order.slottedDate)}
+                            </span>
+                          )}
+                          {isPastDate && (
+                            <span className="rounded bg-[#DC2626]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#F87171]">
+                              Past pickup date
+                            </span>
+                          )}
+                          {isHoldExpired && (
+                            <span className="rounded bg-[#D97706]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
+                              {holdExpiredLabel}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {onConfirmOrder && (
+                            <button
+                              type="button"
+                              disabled={readOnly}
+                              data-testid={`overdue-confirm-${order.id}`}
+                              onClick={() => void onConfirmOrder(order.id)}
+                              className="inline-flex min-h-[28px] items-center gap-1 rounded border border-[#16A34A]/60 bg-[#16A34A]/15 px-2.5 py-1 text-[11px] font-semibold text-[#4ADE80] transition-colors hover:bg-[#16A34A]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                              Mark Confirmed
+                            </button>
+                          )}
+                          {onExtendHold && order.status === 'pre_approved' && (
+                            <button
+                              type="button"
+                              disabled={readOnly}
+                              data-testid={`overdue-extend-hold-${order.id}`}
+                              aria-expanded={isExtendOpen}
+                              onClick={() => handleOpenExtendPanel(order)}
+                              className={`inline-flex min-h-[28px] items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                                isExtendOpen
+                                  ? 'border-[#FBBF24] bg-[#D97706]/25 text-[#FEF3C7]'
+                                  : 'border-[#F59E0B]/60 bg-[#D97706]/15 text-[#FCD34D] hover:bg-[#D97706]/25'
+                              }`}
+                            >
+                              <CalendarClock className="h-3 w-3" aria-hidden="true" />
+                              Extend Hold
+                            </button>
+                          )}
+                          {onBumpOrder && (
+                            <button
+                              type="button"
+                              disabled={readOnly}
+                              data-testid={`overdue-bump-${order.id}`}
+                              title={`Move order to ${nextBumpDate}${order.status === 'pre_approved' ? ' and reset hold timer' : ''}`}
+                              onClick={() => void onBumpOrder(order.id, nextBumpDate)}
+                              className="inline-flex min-h-[28px] items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0EA5E9]/15 px-2.5 py-1 text-[11px] font-semibold text-[#38BDF8] transition-colors hover:bg-[#0EA5E9]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <span>Bump</span>
+                              <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                              <span>{bumpLabel}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={readOnly}
+                            data-testid={`overdue-release-${order.id}`}
+                            onClick={() => void onReleaseHold(order.id)}
+                            className="inline-flex min-h-[28px] items-center rounded border border-[#D97706]/50 bg-[#D97706]/10 px-2.5 py-1 text-[11px] font-medium text-[#FBBF24] transition-colors hover:bg-[#D97706]/20 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Return to Waitlist
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {onConfirmOrder && (
-                          <button
-                            type="button"
-                            disabled={readOnly}
-                            data-testid={`overdue-confirm-${order.id}`}
-                            onClick={() => void onConfirmOrder(order.id)}
-                            className="inline-flex min-h-[28px] items-center gap-1 rounded border border-[#16A34A]/60 bg-[#16A34A]/15 px-2.5 py-1 text-[11px] font-semibold text-[#4ADE80] transition-colors hover:bg-[#16A34A]/25 disabled:cursor-not-allowed disabled:opacity-45"
-                          >
-                            <Check className="h-3 w-3" aria-hidden="true" />
-                            Mark Confirmed
-                          </button>
-                        )}
-                        {onBumpOrder && (
-                          <button
-                            type="button"
-                            disabled={readOnly}
-                            data-testid={`overdue-bump-${order.id}`}
-                            title={`Move order to ${nextBumpDate}${order.status === 'pre_approved' ? ' and reset hold timer' : ''}`}
-                            onClick={() => void onBumpOrder(order.id, nextBumpDate)}
-                            className="inline-flex min-h-[28px] items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0EA5E9]/15 px-2.5 py-1 text-[11px] font-semibold text-[#38BDF8] transition-colors hover:bg-[#0EA5E9]/25 disabled:cursor-not-allowed disabled:opacity-45"
-                          >
-                            <span>Bump</span>
-                            <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                            <span>{bumpLabel}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={readOnly}
-                          data-testid={`overdue-release-${order.id}`}
-                          onClick={() => void onReleaseHold(order.id)}
-                          className="inline-flex min-h-[28px] items-center rounded border border-[#D97706]/50 bg-[#D97706]/10 px-2.5 py-1 text-[11px] font-medium text-[#FBBF24] transition-colors hover:bg-[#D97706]/20 disabled:cursor-not-allowed disabled:opacity-45"
+                      {isExtendOpen && onExtendHold && (
+                        <div
+                          data-testid={`overdue-extend-panel-${order.id}`}
+                          className="flex flex-wrap items-center gap-2 rounded border border-[#F59E0B]/40 bg-[#161D24] px-2.5 py-2 text-[11px]"
                         >
-                          Return to Waitlist
-                        </button>
-                      </div>
+                          <span className="font-semibold text-[#FCD34D]">Add time:</span>
+                          {[24, 48, 72].map((hrs) => (
+                            <button
+                              key={hrs}
+                              type="button"
+                              disabled={readOnly || extendSubmitting}
+                              data-testid={`overdue-extend-${hrs}h-${order.id}`}
+                              onClick={() => void handleSubmitExtend(order.id, { addHours: hrs })}
+                              className="min-h-[26px] rounded border border-[#F59E0B]/50 bg-[#D97706]/15 px-2 py-0.5 font-mono font-semibold text-[#FCD34D] transition-colors hover:bg-[#D97706]/30 disabled:opacity-45"
+                            >
+                              +{hrs}h
+                            </button>
+                          ))}
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={1}
+                              max={720}
+                              step={1}
+                              aria-label="Custom extension hours"
+                              data-testid={`overdue-extend-hours-input-${order.id}`}
+                              value={extendCustomHours}
+                              onChange={(e) => setExtendCustomHours(e.target.value)}
+                              className="h-[26px] w-16 rounded border border-[#283340] bg-[#0F1419] px-1.5 font-mono text-[11px] text-[#F0F6FC] focus:border-[#FBBF24] focus:outline-none"
+                            />
+                            <span className="text-[#8B949E]">h</span>
+                            <button
+                              type="button"
+                              disabled={readOnly || extendSubmitting || !canApplyCustomHours}
+                              data-testid={`overdue-extend-hours-apply-${order.id}`}
+                              onClick={() =>
+                                void handleSubmitExtend(order.id, {
+                                  addHours: Math.round(parsedCustomExtendHours),
+                                })
+                              }
+                              className="min-h-[26px] rounded border border-[#38BDF8]/50 bg-[#0EA5E9]/15 px-2 py-0.5 font-semibold text-[#38BDF8] transition-colors hover:bg-[#0EA5E9]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              Add
+                            </button>
+                          </div>
+
+                          <span className="hidden text-[#484F58] sm:inline">|</span>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[#C9D1D9]">Or hold until:</span>
+                            <input
+                              type="date"
+                              min={workspace.today}
+                              aria-label="Extend hold until date"
+                              data-testid={`overdue-extend-date-input-${order.id}`}
+                              value={extendUntilDate}
+                              onChange={(e) => setExtendUntilDate(e.target.value)}
+                              className="h-[26px] rounded border border-[#283340] bg-[#0F1419] px-2 font-mono text-[11px] text-[#F0F6FC] focus:border-[#FBBF24] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                readOnly ||
+                                extendSubmitting ||
+                                !extendUntilDate ||
+                                extendUntilDate < workspace.today
+                              }
+                              data-testid={`overdue-extend-date-apply-${order.id}`}
+                              onClick={() =>
+                                void handleSubmitExtend(order.id, { untilDate: extendUntilDate })
+                              }
+                              className="min-h-[26px] rounded border border-[#16A34A]/60 bg-[#16A34A]/15 px-2.5 py-0.5 font-semibold text-[#4ADE80] transition-colors hover:bg-[#16A34A]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              Set Date
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={extendSubmitting}
+                            onClick={() => setExtendingHoldOrderId(null)}
+                            className="ml-auto rounded px-1.5 py-0.5 text-[#8B949E] hover:text-[#F0F6FC]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2003,9 +2169,14 @@ export function CalendarWorkspace({
                                 order.status === 'pre_approved'
                                   ? getAgingHoldHours(order.preApprovedAt)
                                   : null;
-                              const overThreshold =
-                                agingHours !== null &&
-                                agingHours >= workspace.settings.holdThresholdHours;
+                              const chipHoldStatus = resolveOrderHoldStatus({
+                                status: order.status,
+                                preApprovedAt: order.preApprovedAt,
+                                customHoldHours: order.customHoldHours,
+                                holdUntil: order.holdUntil,
+                                defaultHoldHours: workspace.settings.holdThresholdHours,
+                              });
+                              const overThreshold = chipHoldStatus.isExpired;
                               const isMovingAway =
                                 draggingOrderId === order.id &&
                                 dragOverDate !== null &&
@@ -2066,6 +2237,19 @@ export function CalendarWorkspace({
                                         </span>
                                       </>
                                     )}
+                                    {!overThreshold &&
+                                      order.status === 'pre_approved' &&
+                                      chipHoldStatus.isCustomHold && (
+                                        <>
+                                          <span className="text-[#484F58]">·</span>
+                                          <span className="font-medium text-[#FCD34D]">
+                                            {chipHoldStatus.hasExplicitHoldUntil &&
+                                            chipHoldStatus.expiresAtIso
+                                              ? `Hold til ${formatLocalDateNoYear(new Date(chipHoldStatus.expiresAtIso), workspace.settings.timezone)}`
+                                              : `${chipHoldStatus.effectiveHoldHours}h hold`}
+                                          </span>
+                                        </>
+                                      )}
                                     {order.odooUpdatedAfterSlot && (
                                       <>
                                         <span className="text-[#484F58]">·</span>

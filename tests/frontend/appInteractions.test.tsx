@@ -7,7 +7,7 @@ import App from '../../src/App';
 import { computeDragAutoScrollStep } from '../../src/components/CalendarWorkspace';
 import { resetCustomerAutocompleteSessionCache } from '../../src/components/CustomerAutocompleteInput';
 import { copyRichMessageToClipboard } from '../../src/lib/api';
-import type { PublicAvailabilityResult, WorkspacePayload } from '../../src/shared/types';
+import type { OrderRecord, PublicAvailabilityResult, WorkspacePayload } from '../../src/shared/types';
 
 function makeBaseWorkspace(overrides?: Partial<WorkspacePayload>): WorkspacePayload {
   return {
@@ -3878,6 +3878,182 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     expect(await screen.findByTestId('quick-add-modal')).toBeInTheDocument();
     expect(screen.getByTestId('quick-add-date-input')).toHaveValue('');
     expect(screen.getByTestId('quick-add-submit-btn')).toHaveTextContent('Add to Waitlist Queue');
+  });
+
+  it('extends expired holds by hours or specific date from the Needs Attention banner and saves per-order custom hold overrides in OrderDetailDrawer', async () => {
+    const user = userEvent.setup();
+    const expiredOrder1: OrderRecord = {
+      id: 401,
+      source: 'manual',
+      status: 'pre_approved',
+      timingType: 'specific_date',
+      requestedDate: '2026-11-28',
+      slottedDate: '2026-11-28',
+      isLocked: false,
+      customerName: 'Hold Hannah',
+      customerNameOverridden: false,
+      customerEmail: 'hannah@example.com',
+      customerPhone: null,
+      pickupChannelId: 1,
+      freeTextPickup: null,
+      notes: null,
+      preApprovedAt: '2026-11-20T15:00:00.000Z',
+      customHoldHours: null,
+      holdUntil: null,
+      standingOrderId: null,
+      standingOccurrenceDate: null,
+      odooQuotationId: null,
+      odooQuotationName: null,
+      odooPartnerId: null,
+      odooCreatedAtLocal: null,
+      odooRawNotes: null,
+      odooRawLines: [],
+      odooUpdatedAfterSlot: false,
+      odooMissingFlagged: false,
+      odooSuggestedConfirmed: null,
+      items: [{ trackedItemId: 1, quantity: 2 }],
+      chatter: [],
+      createdAt: '2026-11-20T15:00:00.000Z',
+      updatedAt: '2026-11-20T15:00:00.000Z',
+    };
+    const expiredOrder2: OrderRecord = {
+      ...expiredOrder1,
+      id: 402,
+      customerName: 'Date Derek',
+      slottedDate: '2026-11-29',
+      requestedDate: '2026-11-29',
+    };
+
+    const ws = makeBaseWorkspace();
+    ws.orders = [...ws.orders, expiredOrder1, expiredOrder2];
+    ws.expiredHoldOrders = [expiredOrder1, expiredOrder2];
+
+    const extendCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const updateCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const preApproveCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input.endsWith('/extend-hold') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          extendCalls.push({ url: input, body });
+          const match = /\/orders\/(\d+)\/extend-hold$/.exec(input);
+          const id = match ? Number(match[1]) : 0;
+          const nextIso = body.untilDate
+            ? '2026-12-01T04:59:59.000Z'
+            : '2026-11-26T18:00:00.000Z';
+          ws.orders = ws.orders.map((o) => (o.id === id ? { ...o, holdUntil: nextIso } : o));
+          ws.expiredHoldOrders = (ws.expiredHoldOrders ?? []).filter((o) => o.id !== id);
+          const updated = ws.orders.find((o) => o.id === id)!;
+          return new Response(JSON.stringify({ order: updated, holdUntil: nextIso }), {
+            status: 200,
+          });
+        }
+        if (/^\.\/api\/orders\/\d+$/.test(input) && method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          updateCalls.push({ url: input, body });
+          const id = Number(input.split('/').pop());
+          ws.orders = ws.orders.map((o) =>
+            o.id === id
+              ? {
+                  ...o,
+                  customHoldHours:
+                    body.customHoldHours !== undefined
+                      ? (body.customHoldHours as number | null)
+                      : o.customHoldHours,
+                }
+              : o
+          );
+          return new Response(JSON.stringify(ws.orders.find((o) => o.id === id)), { status: 200 });
+        }
+        if (input.endsWith('/pre-approve') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          preApproveCalls.push({ url: input, body });
+          const match = /\/orders\/(\d+)\/pre-approve$/.exec(input);
+          const id = match ? Number(match[1]) : 0;
+          const target = ws.orders.find((o) => o.id === id) ?? ws.orders[0];
+          return new Response(
+            JSON.stringify({
+              order: { ...target, status: 'pre_approved', customHoldHours: 96 },
+              message: 'Pre-approved with custom hold',
+              selectedTemplateId: null,
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    render(<App />);
+
+    // Both expired holds appear in Needs Attention banner
+    expect(await screen.findByTestId('overdue-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('overdue-order-401')).toBeInTheDocument();
+    expect(screen.getByTestId('overdue-order-402')).toBeInTheDocument();
+
+    // 1. Extend Hold Hannah (401) by +48h directly from Needs Attention banner
+    await user.click(screen.getByTestId('overdue-extend-hold-401'));
+    expect(screen.getByTestId('overdue-extend-panel-401')).toBeInTheDocument();
+    await user.click(screen.getByTestId('overdue-extend-48h-401'));
+
+    await waitFor(() => {
+      expect(extendCalls).toContainEqual({
+        url: './api/orders/401/extend-hold',
+        body: { addHours: 48 },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('overdue-order-401')).not.toBeInTheDocument();
+    });
+
+    // 2. Extend Date Derek (402) until a specific date (2026-11-30)
+    await user.click(screen.getByTestId('overdue-extend-hold-402'));
+    const dateInput = screen.getByTestId('overdue-extend-date-input-402');
+    fireEvent.change(dateInput, { target: { value: '2026-11-30' } });
+    await user.click(screen.getByTestId('overdue-extend-date-apply-402'));
+
+    await waitFor(() => {
+      expect(extendCalls).toContainEqual({
+        url: './api/orders/402/extend-hold',
+        body: { untilDate: '2026-11-30' },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('overdue-banner')).not.toBeInTheDocument();
+    });
+
+    // 3. Open OrderDetailDrawer on order 10, set a custom 72h hold via preset, and save
+    await user.click(screen.getByTestId('order-chip-10'));
+    expect(await screen.findByTestId('order-hold-override-section')).toBeInTheDocument();
+    await user.click(screen.getByTestId('order-custom-hold-preset-72'));
+    expect(screen.getByTestId('order-custom-hold-hours-input')).toHaveValue(72);
+    await user.click(screen.getByTestId('order-save-btn'));
+
+    await waitFor(() => {
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0].url).toBe('./api/orders/10');
+      expect(updateCalls[0].body.customHoldHours).toBe(72);
+      expect(updateCalls[0].body.holdUntilDate).toBeUndefined();
+    });
+
+    // 4. Re-open order 10, set a specific Hold Until date, and click Pre-Approve -> forwards override to pre-approve API
+    await user.click(screen.getByTestId('order-chip-10'));
+    const drawerHoldDateInput = await screen.findByTestId('order-hold-until-date-input');
+    fireEvent.change(drawerHoldDateInput, { target: { value: '2026-12-01' } });
+    await user.click(screen.getByTestId('order-pre-approve-btn'));
+
+    await waitFor(() => {
+      expect(preApproveCalls).toContainEqual({
+        url: './api/orders/10/pre-approve',
+        body: { customHoldHours: 72, holdUntilDate: '2026-12-01' },
+      });
+    });
   });
 });
 

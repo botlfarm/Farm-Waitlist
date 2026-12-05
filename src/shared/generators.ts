@@ -231,6 +231,7 @@ export function formatHoldCutoffDuration(hours: number): string {
 export function resolveHoldCutoffValues(params: {
   holdThresholdHours?: number;
   baseIso?: string | null;
+  holdUntil?: string | null;
   timezone?: string;
   now?: Date;
 }): {
@@ -247,7 +248,11 @@ export function resolveHoldCutoffValues(params: {
   const tz = params.timezone || DEFAULT_TIMEZONE;
   const baseDate = params.baseIso ? new Date(params.baseIso) : params.now ?? new Date();
   const validBase = Number.isNaN(baseDate.getTime()) ? params.now ?? new Date() : baseDate;
-  const deadline = new Date(validBase.getTime() + safeHours * 3_600_000);
+  const explicitHoldDate = params.holdUntil ? new Date(params.holdUntil) : null;
+  const deadline =
+    explicitHoldDate && !Number.isNaN(explicitHoldDate.getTime())
+      ? explicitHoldDate
+      : new Date(validBase.getTime() + safeHours * 3_600_000);
 
   return {
     holdCutoff: formatHoldCutoffDuration(safeHours),
@@ -378,6 +383,7 @@ export interface EffectiveOrderDeadline {
 export function resolveEffectiveOrderDeadline(params: {
   holdThresholdHours?: number;
   baseIso?: string | null;
+  holdUntil?: string | null;
   timezone?: string;
   now?: Date;
   pickupDate?: string | null;
@@ -393,7 +399,13 @@ export function resolveEffectiveOrderDeadline(params: {
   const tz = params.timezone || DEFAULT_TIMEZONE;
   const baseDate = params.baseIso ? new Date(params.baseIso) : params.now ?? new Date();
   const validBase = Number.isNaN(baseDate.getTime()) ? params.now ?? new Date() : baseDate;
-  const rawHoldInstant = new Date(validBase.getTime() + safeHours * 3_600_000);
+  const explicitHoldDate = params.holdUntil ? new Date(params.holdUntil) : null;
+  const isExplicitHoldUntil = Boolean(
+    explicitHoldDate && !Number.isNaN(explicitHoldDate.getTime())
+  );
+  const rawHoldInstant = isExplicitHoldUntil
+    ? explicitHoldDate!
+    : new Date(validBase.getTime() + safeHours * 3_600_000);
 
   const rawHoldDateYmd = formatDateKeyInTimezone(rawHoldInstant, tz);
   const rawHoldTimeHHMM = formatLocalTimeHHMM(rawHoldInstant, tz);
@@ -411,10 +423,15 @@ export function resolveEffectiveOrderDeadline(params: {
   if (orderCutoff.hasExplicitCutoffTime && orderCutoff.cutoffTimeHHMM) {
     alignedToCutoffTime = true;
     alignedHoldTimeHHMM = orderCutoff.cutoffTimeHHMM;
-    alignedHoldDateYmd =
-      rawHoldTimeHHMM <= orderCutoff.cutoffTimeHHMM
-        ? rawHoldDateYmd
-        : addDays(rawHoldDateYmd, 1);
+    if (isExplicitHoldUntil && rawHoldTimeHHMM === '23:59') {
+      // Explicit date-based hold ("hold until YYYY-MM-DD") aligns to that same day's cutoff time
+      alignedHoldDateYmd = rawHoldDateYmd;
+    } else {
+      alignedHoldDateYmd =
+        rawHoldTimeHHMM <= orderCutoff.cutoffTimeHHMM
+          ? rawHoldDateYmd
+          : addDays(rawHoldDateYmd, 1);
+    }
   }
 
   const alignedHoldSortKey = `${alignedHoldDateYmd}T${alignedHoldTimeHHMM}`;
@@ -555,9 +572,16 @@ export function renderPreApprovalMessage(params: {
   const nameParts = splitCustomerName(order.customerName);
   const itemsSummary = formatOrderItemsSummary(order, itemsById);
   const orderRef = (order.odooQuotationName ?? '').trim();
+  const effectiveHoldHours =
+    typeof order.customHoldHours === 'number' &&
+    Number.isFinite(order.customHoldHours) &&
+    order.customHoldHours > 0
+      ? Math.round(order.customHoldHours)
+      : holdThresholdHours;
   const holdValues = resolveHoldCutoffValues({
-    holdThresholdHours,
+    holdThresholdHours: effectiveHoldHours,
     baseIso: order.preApprovedAt,
+    holdUntil: order.holdUntil,
     timezone,
     now,
   });
@@ -567,8 +591,9 @@ export function renderPreApprovalMessage(params: {
     showSameDay: publicSnippetShowSameDay,
   });
   const effectiveDeadline = resolveEffectiveOrderDeadline({
-    holdThresholdHours,
+    holdThresholdHours: effectiveHoldHours,
     baseIso: order.preApprovedAt,
+    holdUntil: order.holdUntil,
     timezone,
     now,
     pickupDate: effectiveYmd,

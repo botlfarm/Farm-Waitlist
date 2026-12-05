@@ -2,6 +2,7 @@ import {
   ArrowRight,
   Calendar,
   CalendarCheck,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronUp,
@@ -35,12 +36,17 @@ import {
   type CandidateSlotFit,
 } from '../shared/supplyEngine';
 import {
+  DEFAULT_TIMEZONE,
   ISO_WEEKDAY_LABELS,
+  addDays,
   formatAgingBadge,
+  formatDateKeyInTimezone,
   formatDateNoYear,
+  formatLocalDateTimeNoYear,
   formatShortCalendarDate,
   getAgingHoldHours,
   getIsoWeekday,
+  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   CalendarDayProjection,
@@ -63,6 +69,9 @@ export type OrderSavePatch = Partial<{
   notes: string | null;
   items: OrderItemLine[];
   clearOdooUpdatedFlag: boolean;
+  customHoldHours: number | null;
+  holdUntil: string | null;
+  holdUntilDate: string | null;
 }>;
 
 interface OrderDetailDrawerProps {
@@ -72,6 +81,7 @@ interface OrderDetailDrawerProps {
   channels: PickupChannel[];
   days: CalendarDayProjection[];
   today: string;
+  timezone?: string;
   weeks: number;
   holdThresholdHours: number;
   odooConfigured?: boolean;
@@ -85,7 +95,14 @@ interface OrderDetailDrawerProps {
     draftPatch?: OrderSavePatch
   ) => Promise<void>;
   onExtendWeeks: () => void;
-  onPreApprove: (orderId: number) => Promise<void>;
+  onPreApprove: (
+    orderId: number,
+    overrides?: { customHoldHours?: number | null; holdUntilDate?: string | null }
+  ) => Promise<void>;
+  onExtendHold?: (
+    orderId: number,
+    payload: { addHours?: number; untilDate?: string }
+  ) => Promise<void>;
   onConfirmOrder?: (orderId: number) => Promise<void>;
   onBumpOrder?: (orderId: number, targetDate?: string) => Promise<void>;
   onReleaseHold: (orderId: number) => Promise<void>;
@@ -299,6 +316,7 @@ export function OrderDetailDrawer({
   channels,
   days,
   today,
+  timezone = DEFAULT_TIMEZONE,
   weeks,
   holdThresholdHours,
   odooConfigured = false,
@@ -309,6 +327,7 @@ export function OrderDetailDrawer({
   onQuickSlotOrder,
   onExtendWeeks,
   onPreApprove,
+  onExtendHold,
   onConfirmOrder,
   onBumpOrder,
   onReleaseHold,
@@ -329,6 +348,13 @@ export function OrderDetailDrawer({
   const [status, setStatus] = useState<OrderStatus>('waitlist');
   const [isLocked, setIsLocked] = useState(false);
   const [notes, setNotes] = useState('');
+  const [customHoldHoursText, setCustomHoldHoursText] = useState('');
+  const [holdUntilDate, setHoldUntilDate] = useState('');
+  const [initialHoldUntilDate, setInitialHoldUntilDate] = useState('');
+  const [extendOpen, setExtendOpen] = useState(false);
+  const [extendCustomHours, setExtendCustomHours] = useState('24');
+  const [extendUntilDate, setExtendUntilDate] = useState('');
+  const [extendSubmitting, setExtendSubmitting] = useState(false);
   const [orderItems, setOrderItems] = useState<
     Array<{ rowKey: string; trackedItemId: number; qtyText: string }>
   >([]);
@@ -367,6 +393,16 @@ export function OrderDetailDrawer({
     setStatus(order.status);
     setIsLocked(order.isLocked);
     setNotes(getInitialGeneralNotes(order));
+    setCustomHoldHoursText(order.customHoldHours ? String(order.customHoldHours) : '');
+    const derivedHoldDate =
+      order.holdUntil && !Number.isNaN(new Date(order.holdUntil).getTime())
+        ? formatDateKeyInTimezone(new Date(order.holdUntil), timezone)
+        : '';
+    setHoldUntilDate(derivedHoldDate);
+    setInitialHoldUntilDate(derivedHoldDate);
+    setExtendOpen(false);
+    setExtendCustomHours('24');
+    setExtendUntilDate(addDays(today, 2));
     setOrderItems(
       order.items.map((l, idx) => ({
         rowKey: `init-${order.id}-${idx}-${l.trackedItemId}`,
@@ -383,7 +419,7 @@ export function OrderDetailDrawer({
     setLocalDismissedIds([]);
     setInspectingDuplicateId(null);
     setShowAllDuplicates(false);
-  }, [order]);
+  }, [order, timezone, today]);
 
   const mergeCandidates = useMemo(() => {
     if (!order || isStandingRecurringOrder(order)) {
@@ -465,7 +501,23 @@ export function OrderDetailDrawer({
 
   const agingHours =
     order.status === 'pre_approved' ? getAgingHoldHours(order.preApprovedAt) : null;
-  const isHoldOverThreshold = agingHours !== null && agingHours >= holdThresholdHours;
+  const holdStatus = resolveOrderHoldStatus({
+    status: order.status,
+    preApprovedAt: order.preApprovedAt,
+    customHoldHours: order.customHoldHours,
+    holdUntil: order.holdUntil,
+    defaultHoldHours: holdThresholdHours,
+  });
+  const isHoldOverThreshold = holdStatus.isExpired;
+
+  const parsedCustomHoldHours: number | null = (() => {
+    const trimmed = customHoldHoursText.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 1 || n > 720) return null;
+    return Math.round(n);
+  })();
+  const holdUntilDateChanged = holdUntilDate !== initialHoldUntilDate;
 
   const validDraftItems = parsedOrderItems;
   const itemsSummary =
@@ -498,6 +550,8 @@ export function OrderDetailDrawer({
     notes: notes.trim() || null,
     items: validDraftItems,
     clearOdooUpdatedFlag: true,
+    customHoldHours: parsedCustomHoldHours,
+    ...(holdUntilDateChanged ? { holdUntilDate: holdUntilDate || null } : {}),
   });
 
   const handleSave = async () => {
@@ -520,6 +574,8 @@ export function OrderDetailDrawer({
     if (parsedChannelId !== order.pickupChannelId) return true;
     if ((requestedDate || null) !== order.requestedDate) return true;
     if (isLocked !== order.isLocked) return true;
+    if ((parsedCustomHoldHours ?? null) !== (order.customHoldHours ?? null)) return true;
+    if (holdUntilDateChanged) return true;
     const baselineNotes = getInitialGeneralNotes(order).trim() || null;
     if ((notes.trim() || null) !== baselineNotes) return true;
     if (validDraftItems.length !== order.items.length) return true;
@@ -528,6 +584,17 @@ export function OrderDetailDrawer({
         line.trackedItemId !== order.items[idx]?.trackedItemId ||
         line.quantity !== order.items[idx]?.quantity
     );
+  };
+
+  const handleSubmitExtendHold = async (payload: { addHours?: number; untilDate?: string }) => {
+    if (!onExtendHold || readOnly || extendSubmitting) return;
+    setExtendSubmitting(true);
+    try {
+      await onExtendHold(order.id, payload);
+      setExtendOpen(false);
+    } finally {
+      setExtendSubmitting(false);
+    }
   };
 
   const handleQuickSlot = async (targetDate: string) => {
@@ -932,7 +999,9 @@ export function OrderDetailDrawer({
 
           {/* Aging / Past-Date Pre-Approved Hold Notice */}
           {order.status === 'pre_approved' &&
-            (agingHours !== null || Boolean(order.slottedDate && order.slottedDate < today)) &&
+            (agingHours !== null ||
+              holdStatus.hasExplicitHoldUntil ||
+              Boolean(order.slottedDate && order.slottedDate < today)) &&
             (() => {
               const isPastDate = Boolean(order.slottedDate && order.slottedDate < today);
               const nextBumpDate = computeNextBumpDate(order, channels, today);
@@ -940,6 +1009,11 @@ export function OrderDetailDrawer({
                 nextBumpDate === today
                   ? `Today (${formatDateNoYear(nextBumpDate)})`
                   : formatDateNoYear(nextBumpDate);
+              const parsedExtendHours = Number(extendCustomHours);
+              const canApplyExtendHours =
+                Number.isFinite(parsedExtendHours) &&
+                parsedExtendHours >= 1 &&
+                parsedExtendHours <= 720;
 
               return (
                 <div
@@ -957,11 +1031,20 @@ export function OrderDetailDrawer({
                         Past pickup date
                       </span>
                     )}
+                    {isHoldOverThreshold && (
+                      <span className="rounded bg-[#D97706]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
+                        Hold expired
+                      </span>
+                    )}
                     {agingHours !== null && (
                       <span className="font-semibold">{formatAgingBadge(agingHours)}</span>
                     )}
                     <span className="text-[#8B949E]">
-                      Pre-approved hold cutoff: {holdThresholdHours}h
+                      {holdStatus.hasExplicitHoldUntil && holdStatus.expiresAtIso
+                        ? `Hold until ${formatLocalDateTimeNoYear(new Date(holdStatus.expiresAtIso), timezone)}`
+                        : order.customHoldHours
+                          ? `Custom hold cutoff: ${holdStatus.effectiveHoldHours}h`
+                          : `Pre-approved hold cutoff: ${holdThresholdHours}h`}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -975,6 +1058,23 @@ export function OrderDetailDrawer({
                       >
                         <Check className="h-3.5 w-3.5" aria-hidden="true" />
                         Mark Confirmed
+                      </button>
+                    )}
+                    {onExtendHold && (
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        data-testid="order-extend-hold-btn"
+                        aria-expanded={extendOpen}
+                        onClick={() => setExtendOpen((prev) => !prev)}
+                        className={`inline-flex min-h-[34px] items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          extendOpen
+                            ? 'border-[#FBBF24] bg-[#D97706]/25 text-[#FEF3C7]'
+                            : 'border-[#F59E0B]/60 bg-[#D97706]/15 text-[#FCD34D] hover:bg-[#D97706]/25'
+                        }`}
+                      >
+                        <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                        Extend Hold
                       </button>
                     )}
                     {onBumpOrder && order.slottedDate && (
@@ -1000,6 +1100,84 @@ export function OrderDetailDrawer({
                       Release Hold / Return to Waitlist
                     </button>
                   </div>
+
+                  {extendOpen && onExtendHold && (
+                    <div
+                      data-testid="order-extend-hold-panel"
+                      className="flex flex-col gap-2 rounded-md border border-[#F59E0B]/40 bg-[#0F1419] p-3 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#FCD34D]">Add time:</span>
+                        {[24, 48, 72].map((hrs) => (
+                          <button
+                            key={hrs}
+                            type="button"
+                            disabled={readOnly || extendSubmitting}
+                            data-testid={`order-extend-${hrs}h-btn`}
+                            onClick={() => void handleSubmitExtendHold({ addHours: hrs })}
+                            className="min-h-[28px] rounded border border-[#F59E0B]/50 bg-[#D97706]/15 px-2.5 py-1 font-mono font-semibold text-[#FCD34D] hover:bg-[#D97706]/30 disabled:opacity-45"
+                          >
+                            +{hrs}h
+                          </button>
+                        ))}
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={1}
+                            max={720}
+                            step={1}
+                            aria-label="Custom extension hours"
+                            data-testid="order-extend-hours-input"
+                            value={extendCustomHours}
+                            onChange={(e) => setExtendCustomHours(e.target.value)}
+                            className="h-[28px] w-16 rounded border border-[#283340] bg-[#161D24] px-2 font-mono text-[11px] text-[#F0F6FC] focus:border-[#FBBF24] focus:outline-none"
+                          />
+                          <span className="text-[#8B949E]">h</span>
+                          <button
+                            type="button"
+                            disabled={readOnly || extendSubmitting || !canApplyExtendHours}
+                            data-testid="order-extend-hours-apply-btn"
+                            onClick={() =>
+                              void handleSubmitExtendHold({
+                                addHours: Math.round(parsedExtendHours),
+                              })
+                            }
+                            className="min-h-[28px] rounded border border-[#38BDF8]/50 bg-[#0EA5E9]/15 px-2.5 py-1 font-semibold text-[#38BDF8] hover:bg-[#0EA5E9]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-[#283340] pt-2">
+                        <span className="font-semibold text-[#C9D1D9]">Or hold until date:</span>
+                        <input
+                          type="date"
+                          min={today}
+                          aria-label="Extend hold until date"
+                          data-testid="order-extend-date-input"
+                          value={extendUntilDate}
+                          onChange={(e) => setExtendUntilDate(e.target.value)}
+                          className="h-[28px] rounded border border-[#283340] bg-[#161D24] px-2 font-mono text-[11px] text-[#F0F6FC] focus:border-[#FBBF24] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            readOnly ||
+                            extendSubmitting ||
+                            !extendUntilDate ||
+                            extendUntilDate < today
+                          }
+                          data-testid="order-extend-date-apply-btn"
+                          onClick={() =>
+                            void handleSubmitExtendHold({ untilDate: extendUntilDate })
+                          }
+                          className="min-h-[28px] rounded border border-[#16A34A]/60 bg-[#16A34A]/15 px-2.5 py-1 font-semibold text-[#4ADE80] hover:bg-[#16A34A]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Set Date
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -1557,14 +1735,132 @@ export function OrderDetailDrawer({
               ))}
             </div>
             {order.status !== 'ignored' && (
-              <button
-                type="button"
-                data-testid="order-pre-approve-btn"
-                onClick={() => void onPreApprove(order.id)}
-                className="min-h-[40px] w-full rounded-md border border-[#22C55E]/60 bg-[#16A34A]/15 px-4 py-2 text-sm font-semibold text-[#4ADE80] transition-colors hover:bg-[#16A34A]/25"
-              >
-                Pre-Approve &amp; Open Copy Message
-              </button>
+              <>
+                <div
+                  data-testid="order-hold-override-section"
+                  className="rounded-md border border-[#283340] bg-[#11171D] p-3"
+                >
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <CalendarClock className="h-3.5 w-3.5 text-[#FCD34D]" aria-hidden="true" />
+                      <span className="text-xs font-semibold text-[#C9D1D9]">
+                        Custom Hold Time
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-[#8B949E]">
+                      {holdUntilDate
+                        ? `Hold until ${formatDateNoYear(holdUntilDate)}`
+                        : parsedCustomHoldHours
+                          ? `${parsedCustomHoldHours}h override (default ${holdThresholdHours}h)`
+                          : `Using default (${holdThresholdHours}h)`}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <div className="mb-1 flex items-center justify-between">
+                        <label
+                          htmlFor="order-custom-hold-hours"
+                          className="text-[11px] font-medium text-[#8B949E]"
+                        >
+                          Custom Duration (hours)
+                        </label>
+                        {customHoldHoursText && (
+                          <button
+                            type="button"
+                            data-testid="order-custom-hold-clear-btn"
+                            onClick={() => setCustomHoldHoursText('')}
+                            className="text-[10px] font-medium text-[#38BDF8] hover:underline"
+                          >
+                            Use default
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="order-custom-hold-hours"
+                        data-testid="order-custom-hold-hours-input"
+                        type="number"
+                        min={1}
+                        max={720}
+                        step={1}
+                        placeholder={`Default (${holdThresholdHours}h)`}
+                        value={customHoldHoursText}
+                        onChange={(e) => setCustomHoldHoursText(e.target.value)}
+                        className="w-full rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 font-mono text-xs text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {[
+                          { hrs: 24, label: '24h' },
+                          { hrs: 48, label: '48h' },
+                          { hrs: 72, label: '72h' },
+                          { hrs: 96, label: '96h' },
+                          { hrs: 168, label: '1 wk' },
+                        ].map((preset) => (
+                          <button
+                            key={preset.hrs}
+                            type="button"
+                            data-testid={`order-custom-hold-preset-${preset.hrs}`}
+                            onClick={() => setCustomHoldHoursText(String(preset.hrs))}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                              parsedCustomHoldHours === preset.hrs
+                                ? 'border-[#FBBF24] bg-[#D97706]/25 text-[#FEF3C7]'
+                                : 'border-[#283340] bg-[#0F1419] text-[#8B949E] hover:border-[#3B4958] hover:text-[#E6EDF3]'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between">
+                        <label
+                          htmlFor="order-hold-until-date"
+                          className="text-[11px] font-medium text-[#8B949E]"
+                        >
+                          Or Hold Until Date
+                        </label>
+                        {holdUntilDate && (
+                          <button
+                            type="button"
+                            data-testid="order-hold-until-clear-btn"
+                            onClick={() => setHoldUntilDate('')}
+                            className="text-[10px] font-medium text-[#38BDF8] hover:underline"
+                          >
+                            Clear date
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="order-hold-until-date"
+                        data-testid="order-hold-until-date-input"
+                        type="date"
+                        min={today}
+                        value={holdUntilDate}
+                        onChange={(e) => setHoldUntilDate(e.target.value)}
+                        className="w-full rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 font-mono text-xs text-[#F0F6FC] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                      <p className="mt-1 text-[10px] text-[#6E7681]">
+                        When set, overrides the hour window through this date.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="order-pre-approve-btn"
+                  onClick={() =>
+                    void onPreApprove(order.id, {
+                      customHoldHours: parsedCustomHoldHours,
+                      ...(holdUntilDateChanged ? { holdUntilDate: holdUntilDate || null } : {}),
+                    })
+                  }
+                  className="min-h-[40px] w-full rounded-md border border-[#22C55E]/60 bg-[#16A34A]/15 px-4 py-2 text-sm font-semibold text-[#4ADE80] transition-colors hover:bg-[#16A34A]/25"
+                >
+                  Pre-Approve &amp; Open Copy Message
+                </button>
+              </>
             )}
           </section>
 

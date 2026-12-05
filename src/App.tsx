@@ -12,6 +12,11 @@ import { SettingsView } from './components/SettingsView';
 import { StandingOrdersView } from './components/StandingOrdersView';
 import { TopBar, type ActiveTab } from './components/TopBar';
 import { ApiError, api } from './lib/api';
+import {
+  DEFAULT_TIMEZONE,
+  formatDateNoYear,
+  formatLocalDateTimeNoYear,
+} from './shared/timezone';
 import type { CalendarDayProjection, OrderRecord, WorkspacePayload } from './shared/types';
 
 interface ToastState {
@@ -322,10 +327,13 @@ export default function App() {
     }
   };
 
-  const handlePreApprove = async (orderId: number) => {
+  const handlePreApprove = async (
+    orderId: number,
+    overrides?: { customHoldHours?: number | null; holdUntilDate?: string | null }
+  ) => {
     if (workspace?.backupPreviewStatus?.active) return;
     try {
-      const { order, message, selectedTemplateId } = await api.preApproveOrder(orderId);
+      const { order, message, selectedTemplateId } = await api.preApproveOrder(orderId, overrides);
       await refreshWorkspace();
       setPreApprovalState({
         open: true,
@@ -336,6 +344,25 @@ export default function App() {
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to pre-approve', 'error');
+    }
+  };
+
+  const handleExtendHold = async (
+    orderId: number,
+    payload: { addHours?: number; untilDate?: string }
+  ) => {
+    if (workspace?.backupPreviewStatus?.active) return;
+    try {
+      const res = await api.extendOrderHold(orderId, payload);
+      await refreshWorkspace();
+      const tz = workspace?.settings.timezone || DEFAULT_TIMEZONE;
+      showToast(
+        payload.untilDate
+          ? `Hold extended through ${formatDateNoYear(payload.untilDate)} (Undo available)`
+          : `Hold extended until ${formatLocalDateTimeNoYear(new Date(res.holdUntil), tz)} (Undo available)`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to extend hold', 'error');
     }
   };
 
@@ -547,6 +574,7 @@ export default function App() {
                 await refreshWorkspace();
                 showToast('Order marked confirmed (Undo available)');
               }}
+              onExtendHold={handleExtendHold}
               onBumpOrder={async (orderId, targetDate) => {
                 const res = await api.bumpOrder(orderId, targetDate);
                 await refreshWorkspace();
@@ -711,6 +739,7 @@ export default function App() {
             channels={workspace.channels}
             days={workspace.days}
             today={workspace.today}
+            timezone={workspace.settings.timezone}
             weeks={workspace.weeks}
             holdThresholdHours={workspace.settings.holdThresholdHours}
             odooConfigured={workspace.odooStatus.configured}
@@ -734,6 +763,7 @@ export default function App() {
             }}
             onExtendWeeks={() => setWeeks((w) => Math.min(26, w + 2))}
             onPreApprove={handlePreApprove}
+            onExtendHold={handleExtendHold}
             onConfirmOrder={async (orderId) => {
               await api.updateOrder(orderId, { status: 'confirmed' });
               await refreshWorkspace();

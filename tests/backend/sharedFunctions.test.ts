@@ -10,6 +10,7 @@ import {
   normalizeCutoffRules,
   normalizeGranularity,
   parseKeywordRulesInput,
+  renderPreApprovalMessage,
   resolveEffectiveOrderDeadline,
   resolveHoldCutoffValues,
   resolvePublicOrderCutoffValues,
@@ -56,7 +57,9 @@ import {
   isDateInFullIgnoredRanges,
   isDateInIgnoredRanges,
   listDateRange,
+  localDateTimeToUtcIso,
   parseOdooUtcToDate,
+  resolveOrderHoldStatus,
 } from '../../src/shared/timezone';
 import type {
   DailySupplyEntry,
@@ -704,6 +707,50 @@ describe('Shared Generators Helper Unit Tests', () => {
     expect(rawFallback.source).toBe('hold');
     expect(rawFallback.alignedToCutoffTime).toBe(false);
     expect(rawFallback.cappedByOrderCutoff).toBe(false);
+
+    // Date-based holdUntil ("hold until Dec 7" at 23:59 local) aligns to Dec 7 at 4:00 PM (same day, not Dec 8!)
+    const holdUntilDec7 = localDateTimeToUtcIso('2026-12-07', '23:59', 'America/New_York');
+    const dateHoldDeadline = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z',
+      holdUntil: holdUntilDec7,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-10',
+      cutoffRules: fourPmDailyRule,
+    });
+    expect(dateHoldDeadline.placeOrderBy).toBe('Mon, Dec 7 at 4:00 PM');
+    expect(dateHoldDeadline.source).toBe('hold');
+
+    // Date-based holdUntil beyond pickup cutoff is still capped by pickup's order cutoff
+    const dateHoldCapped = resolveEffectiveOrderDeadline({
+      holdThresholdHours: 48,
+      baseIso: '2026-12-03T18:00:00.000Z',
+      holdUntil: holdUntilDec7,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-06',
+      cutoffRules: fourPmDailyRule,
+    });
+    expect(dateHoldCapped.placeOrderBy).toBe('Sat, Dec 5 at 4:00 PM');
+    expect(dateHoldCapped.source).toBe('order_cutoff');
+
+    // renderPreApprovalMessage honors per-order customHoldHours (72h) and explicit holdUntil
+    const customHoldOrder = makeOrder({
+      customerName: 'Riley Custom',
+      status: 'pre_approved',
+      slottedDate: '2026-12-12',
+      preApprovedAt: '2026-12-03T18:00:00.000Z', // Dec 3 1pm EST
+      customHoldHours: 72,
+    });
+    const renderedCustom = renderPreApprovalMessage({
+      template: 'Window: {{hold_cutoff}} | By: {{place_order_by}}',
+      order: customHoldOrder,
+      items: [eggsItem],
+      channels: [],
+      holdThresholdHours: 48,
+      timezone: 'America/New_York',
+      publicSnippetCutoffRules: fourPmDailyRule,
+    });
+    expect(renderedCustom).toBe('Window: 72 hours | By: Sun, Dec 6 at 4:00 PM');
   });
 
   it('validates safe HTTP URLs, normalizes cutoff rules, and strips volatile clock fields in serializeAvailabilityForHash', () => {
@@ -984,5 +1031,70 @@ describe('Shared Timezone & Date Utility Unit Tests', () => {
     expect(getAgingHoldHours('2026-11-25T03:00:00.000Z', now)).toBe(12);
     expect(formatAgingBadge(12.8)).toBe('Waiting 12h');
     expect(formatAgingBadge(50)).toBe('Waiting 2d');
+  });
+
+  it('converts local dates/times with localDateTimeToUtcIso (EST/EDT) and evaluates per-order hold status with resolveOrderHoldStatus', () => {
+    // EST (-05:00): 2026-12-10 23:59:59 EST -> 2026-12-11T04:59:59.000Z
+    expect(localDateTimeToUtcIso('2026-12-10', '23:59', 'America/New_York')).toBe(
+      '2026-12-11T04:59:59.000Z'
+    );
+    // EDT (-04:00): 2026-07-10 16:00:00 EDT -> 2026-07-10T20:00:00.000Z
+    expect(localDateTimeToUtcIso('2026-07-10', '16:00', 'America/New_York')).toBe(
+      '2026-07-10T20:00:00.000Z'
+    );
+    expect(() => localDateTimeToUtcIso('bad-date', '23:59')).toThrow();
+    expect(() => localDateTimeToUtcIso('2026-12-10', '25:00')).toThrow();
+
+    const now = new Date('2026-12-05T18:00:00.000Z'); // 50 hours after Dec 3 16:00Z
+    const preApprovedAt = '2026-12-03T16:00:00.000Z';
+
+    // Default 48h hold is expired at 50h
+    const defaultStatus = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt,
+      defaultHoldHours: 48,
+      now,
+    });
+    expect(defaultStatus.isExpired).toBe(true);
+    expect(defaultStatus.effectiveHoldHours).toBe(48);
+    expect(defaultStatus.isCustomHold).toBe(false);
+    expect(defaultStatus.hoursRemaining).toBeCloseTo(-2, 5);
+
+    // Custom 72h hold is still active at 50h (22h remaining)
+    const customHoursStatus = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt,
+      customHoldHours: 72,
+      defaultHoldHours: 48,
+      now,
+    });
+    expect(customHoursStatus.isExpired).toBe(false);
+    expect(customHoursStatus.effectiveHoldHours).toBe(72);
+    expect(customHoursStatus.isCustomHold).toBe(true);
+    expect(customHoursStatus.hasExplicitHoldUntil).toBe(false);
+    expect(customHoursStatus.hoursRemaining).toBeCloseTo(22, 5);
+
+    // Explicit holdUntil takes precedence over default/custom hours
+    const extendedStatus = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt,
+      customHoldHours: 24,
+      holdUntil: '2026-12-07T04:59:59.000Z',
+      defaultHoldHours: 48,
+      now,
+    });
+    expect(extendedStatus.isExpired).toBe(false);
+    expect(extendedStatus.isCustomHold).toBe(true);
+    expect(extendedStatus.hasExplicitHoldUntil).toBe(true);
+    expect(extendedStatus.expiresAtIso).toBe('2026-12-07T04:59:59.000Z');
+
+    // Non-pre_approved orders are never flagged expired
+    const confirmedStatus = resolveOrderHoldStatus({
+      status: 'confirmed',
+      preApprovedAt,
+      defaultHoldHours: 48,
+      now,
+    });
+    expect(confirmedStatus.isExpired).toBe(false);
   });
 });

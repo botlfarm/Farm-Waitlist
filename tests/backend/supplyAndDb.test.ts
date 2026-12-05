@@ -69,7 +69,7 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const mgr = new DatabaseManager(dbPath, backupDir);
     const res = await mgr.init('America/New_York');
 
-    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(res.preMigrateBackup).toBeNull();
     expect(listTrackedItems(mgr.db)).toHaveLength(0);
     expect(listPickupChannels(mgr.db)).toHaveLength(0);
@@ -87,15 +87,15 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const extendedMigrations: Migration[] = [
       ...MIGRATIONS,
       {
-        version: 12,
+        version: 13,
         name: 'add_test_marker_table',
-        sql: 'CREATE TABLE IF NOT EXISTS migration_v12_test (id INTEGER PRIMARY KEY);',
+        sql: 'CREATE TABLE IF NOT EXISTS migration_v13_test (id INTEGER PRIMARY KEY);',
       },
     ];
 
     const mgr2 = new DatabaseManager(dbPath, backupDir, extendedMigrations);
     const res = await mgr2.init('America/New_York');
-    expect(res.appliedVersions).toEqual([12]);
+    expect(res.appliedVersions).toEqual([13]);
     expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
     expect(fs.existsSync(path.join(backupDir, res.preMigrateBackup!))).toBe(true);
     mgr2.close();
@@ -3038,6 +3038,210 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       expect(clearKwRes.status).toBe(200);
       const clearedKeywords = (await clearKwRes.json()) as { keywordRules: string[] };
       expect(clearedKeywords.keywordRules).toEqual([]);
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
+
+  it('persists per-order custom hold times (Migration v12), extends expired holds by hours or date via POST /api/orders/:id/extend-hold, and honors overrides in pre-approval messages and Undo', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    // Fixed clock: Sat, Dec 5, 2026 at 1:00 PM EST (18:00Z)
+    const fixedNow = new Date('2026-12-05T18:00:00.000Z');
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => fixedNow,
+    });
+    const server = app.listen(0);
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      // Configure 48h default hold + 4:00 PM cutoff + template using {{hold_cutoff}} and {{place_order_by}}
+      await fetch(`http://127.0.0.1:${port}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          holdThresholdHours: 48,
+          preApprovalTemplates: [
+            {
+              id: 'default-hold-test',
+              name: 'Default',
+              format: 'plain',
+              body: 'Hi {{first_name}} — {{hold_cutoff}} hold. Please order by {{place_order_by}}.',
+              isDefault: true,
+              channelIds: [],
+              itemIds: [],
+            },
+          ],
+          publicSnippetCutoffRules: [
+            {
+              id: 'daily-4pm',
+              enabled: true,
+              mode: 'days_before',
+              daysBefore: 1,
+              cutoffWeekday: 5,
+              cutoffTime: '16:00',
+              pickupWeekdays: [],
+            },
+          ],
+        }),
+      });
+
+      const itemRes = await fetch(`http://127.0.0.1:${port}/api/items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Standard Eggs',
+          unitLabel: 'dozens',
+          supplyMode: 'continuous',
+          defaultDailyProduction: 10,
+          globalSafetyBuffer: 0,
+        }),
+      });
+      const eggs = (await itemRes.json()) as { id: number };
+
+      // Seed two pre-approved orders created 50 hours ago (Dec 3 16:00Z):
+      // Order A uses default 48h -> expired at 50h
+      // Order B has customHoldHours: 72 -> still active at 50h!
+      const createA = await fetch(`http://127.0.0.1:${port}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Default Donna',
+          timingType: 'specific_date',
+          requestedDate: '2026-12-12',
+          items: [{ trackedItemId: eggs.id, quantity: 2 }],
+        }),
+      });
+      const orderA = (await createA.json()) as { id: number };
+
+      const createB = await fetch(`http://127.0.0.1:${port}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Custom Carl',
+          timingType: 'specific_date',
+          requestedDate: '2026-12-12',
+          customHoldHours: 72,
+          items: [{ trackedItemId: eggs.id, quantity: 2 }],
+        }),
+      });
+      expect(createB.status).toBe(201);
+      const orderB = (await createB.json()) as { id: number; customHoldHours: number | null };
+      expect(orderB.customHoldHours).toBe(72);
+
+      // Put both into pre_approved 50h ago
+      const fiftyHoursAgo = '2026-12-03T16:00:00.000Z';
+      mgr.db
+        .prepare(`UPDATE orders SET status = 'pre_approved', pre_approved_at = ? WHERE id IN (?, ?)`)
+        .run(fiftyHoursAgo, orderA.id, orderB.id);
+
+      const ws1 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        expiredHoldOrders: Array<{ id: number }>;
+      };
+      expect(ws1.expiredHoldOrders.map((o) => o.id)).toEqual([orderA.id]);
+
+      // 1. Extend Order A by +24h -> moves deadline to Dec 6 18:00Z and clears it from expiredHoldOrders
+      const extHoursRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderA.id}/extend-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ addHours: 24 }),
+      });
+      expect(extHoursRes.status).toBe(200);
+      const extHoursBody = (await extHoursRes.json()) as {
+        order: { holdUntil: string | null };
+        holdUntil: string;
+      };
+      expect(extHoursBody.holdUntil).toBe('2026-12-06T18:00:00.000Z');
+      expect(extHoursBody.order.holdUntil).toBe('2026-12-06T18:00:00.000Z');
+
+      const ws2 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        expiredHoldOrders: Array<{ id: number }>;
+      };
+      expect(ws2.expiredHoldOrders).toHaveLength(0);
+
+      // Undo reverts the extension so Order A returns to expiredHoldOrders
+      const undoRes = await fetch(`http://127.0.0.1:${port}/api/checkpoints/undo`, {
+        method: 'POST',
+      });
+      expect(undoRes.status).toBe(200);
+      const wsAfterUndo = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        expiredHoldOrders: Array<{ id: number }>;
+      };
+      expect(wsAfterUndo.expiredHoldOrders.map((o) => o.id)).toEqual([orderA.id]);
+
+      // 2. Extend Order A until a specific future date (2026-12-10) -> rejects past dates with 400
+      const badPastRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderA.id}/extend-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ untilDate: '2026-12-01' }),
+      });
+      expect(badPastRes.status).toBe(400);
+
+      const extDateRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderA.id}/extend-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ untilDate: '2026-12-10' }),
+      });
+      expect(extDateRes.status).toBe(200);
+      const extDateBody = (await extDateRes.json()) as { holdUntil: string };
+      expect(extDateBody.holdUntil).toBe('2026-12-11T04:59:59.000Z'); // Dec 10 23:59:59 EST
+
+      const ws3 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        expiredHoldOrders: Array<{ id: number }>;
+      };
+      expect(ws3.expiredHoldOrders).toHaveLength(0);
+
+      // 3. Pre-approving a new order with a per-order 96h override saves it and renders "96 hours" + aligned deadline
+      const createC = await fetch(`http://127.0.0.1:${port}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Override Owen',
+          timingType: 'specific_date',
+          requestedDate: '2026-12-15',
+          items: [{ trackedItemId: eggs.id, quantity: 3 }],
+        }),
+      });
+      const orderC = (await createC.json()) as { id: number };
+
+      const preApproveRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderC.id}/pre-approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customHoldHours: 96 }),
+      });
+      expect(preApproveRes.status).toBe(200);
+      const preApproveBody = (await preApproveRes.json()) as {
+        order: { customHoldHours: number | null };
+        message: string;
+      };
+      expect(preApproveBody.order.customHoldHours).toBe(96);
+      // Dec 5 1:00 PM EST + 96h = Dec 9 1:00 PM EST -> aligned to 4:00 PM cutoff = Wed, Dec 9 at 4:00 PM
+      expect(preApproveBody.message).toBe(
+        'Hi Override — 96 hours hold. Please order by Wed, Dec 9 at 4:00 PM.'
+      );
+
+      // 4. Release hold clears holdUntil when returning order A to waitlist
+      const releaseRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderA.id}/release-hold`, {
+        method: 'POST',
+      });
+      expect(releaseRes.status).toBe(200);
+      const released = (await releaseRes.json()) as { status: string; holdUntil: string | null };
+      expect(released.status).toBe('waitlist');
+      expect(released.holdUntil).toBeNull();
     } finally {
       server.close();
       mgr.close();

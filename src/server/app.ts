@@ -21,9 +21,10 @@ import {
   DEFAULT_TIMEZONE,
   addDays,
   compareWaitlistOrders,
-  getAgingHoldHours,
   getMondayOfWeek,
   getTodayDateKey,
+  localDateTimeToUtcIso,
+  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   AppSettings,
@@ -117,7 +118,7 @@ const AVAILABILITY_MUTATION_ROUTES: Array<{ method: string; pattern: RegExp }> =
   { method: 'DELETE', pattern: /^\/orders\/\d+$/ },
   {
     method: 'POST',
-    pattern: /^\/orders\/\d+\/(slot|pre-approve|release-hold|bump|ignore|restore-ignored|reconcile|merge)$/,
+    pattern: /^\/orders\/\d+\/(slot|pre-approve|extend-hold|release-hold|bump|ignore|restore-ignored|reconcile|merge)$/,
   },
   { method: 'POST', pattern: /^\/orders\/auto-slot$/ },
   { method: 'POST', pattern: /^\/standing-orders$/ },
@@ -296,8 +297,14 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       if (o.status !== 'pre_approved' || !o.slottedDate || o.slottedDate < today) {
         return false;
       }
-      const aging = getAgingHoldHours(o.preApprovedAt, now);
-      return aging !== null && aging >= holdCutoffHours;
+      return resolveOrderHoldStatus({
+        status: o.status,
+        preApprovedAt: o.preApprovedAt,
+        customHoldHours: o.customHoldHours,
+        holdUntil: o.holdUntil,
+        defaultHoldHours: holdCutoffHours,
+        now,
+      }).isExpired;
     });
 
     const reconciliationOrders = activeOrders.filter(
@@ -781,6 +788,35 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       }
     }
 
+    const customHoldHoursRaw = body.customHoldHours;
+    let initialCustomHoldHours: number | null = null;
+    if (customHoldHoursRaw !== undefined && customHoldHoursRaw !== null && customHoldHoursRaw !== '') {
+      const parsed = Number(customHoldHoursRaw);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 720) {
+        res.status(400).json({ error: 'Custom hold hours must be between 1 and 720' });
+        return;
+      }
+      initialCustomHoldHours = Math.round(parsed);
+    }
+
+    const tz = dbManager.getSettings().timezone || config.timezone || DEFAULT_TIMEZONE;
+    let initialHoldUntil: string | null = null;
+    if (typeof body.holdUntilDate === 'string' && body.holdUntilDate.trim()) {
+      const ymd = body.holdUntilDate.trim();
+      if (!VALID_DATE_RE.test(ymd)) {
+        res.status(400).json({ error: 'Invalid hold-until date format (YYYY-MM-DD)' });
+        return;
+      }
+      initialHoldUntil = localDateTimeToUtcIso(ymd, '23:59', tz);
+    } else if (typeof body.holdUntil === 'string' && body.holdUntil.trim()) {
+      const parsedDt = new Date(body.holdUntil.trim());
+      if (Number.isNaN(parsedDt.getTime())) {
+        res.status(400).json({ error: 'Invalid holdUntil timestamp' });
+        return;
+      }
+      initialHoldUntil = parsedDt.toISOString();
+    }
+
     captureCheckpoint(db, `Add order (${customerName})`);
 
     const nowIso = new Date().toISOString();
@@ -793,11 +829,11 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
           `INSERT INTO orders (
              source, status, timing_type, requested_date, slotted_date, is_locked,
              customer_name, customer_name_overridden, customer_email, customer_phone,
-             pickup_channel_id, free_text_pickup, notes, created_at, updated_at
+             pickup_channel_id, free_text_pickup, notes, custom_hold_hours, hold_until, created_at, updated_at
            ) VALUES (
              'manual', ?, ?, ?, ?, ?,
              ?, 0, ?, ?,
-             ?, ?, ?, ?, ?
+             ?, ?, ?, ?, ?, ?, ?
            )`
         )
         .run(
@@ -812,6 +848,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
           pickupChannelId,
           body.freeTextPickup ? String(body.freeTextPickup).trim() : null,
           body.notes ? String(body.notes).trim() : null,
+          initialCustomHoldHours,
+          initialHoldUntil,
           nowIso,
           nowIso
         );
@@ -938,6 +976,49 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         : existing.customerPhone;
     const clearOdooUpdatedFlag = body.clearOdooUpdatedFlag ? 0 : existing.odooUpdatedAfterSlot ? 1 : 0;
 
+    let nextCustomHoldHours: number | null = existing.customHoldHours ?? null;
+    if (body.customHoldHours !== undefined) {
+      if (body.customHoldHours === null || body.customHoldHours === '') {
+        nextCustomHoldHours = null;
+      } else {
+        const parsed = Number(body.customHoldHours);
+        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 720) {
+          res.status(400).json({ error: 'Custom hold hours must be between 1 and 720' });
+          return;
+        }
+        nextCustomHoldHours = Math.round(parsed);
+      }
+    }
+
+    const tz = dbManager.getSettings().timezone || config.timezone || DEFAULT_TIMEZONE;
+    let nextHoldUntil: string | null = existing.holdUntil ?? null;
+    if (body.holdUntilDate !== undefined) {
+      if (body.holdUntilDate === null || body.holdUntilDate === '') {
+        nextHoldUntil = null;
+      } else if (typeof body.holdUntilDate === 'string' && VALID_DATE_RE.test(body.holdUntilDate.trim())) {
+        nextHoldUntil = localDateTimeToUtcIso(body.holdUntilDate.trim(), '23:59', tz);
+      } else {
+        res.status(400).json({ error: 'Invalid hold-until date format (YYYY-MM-DD)' });
+        return;
+      }
+    } else if (body.holdUntil !== undefined) {
+      if (body.holdUntil === null || body.holdUntil === '') {
+        nextHoldUntil = null;
+      } else if (typeof body.holdUntil === 'string' && VALID_DATE_RE.test(body.holdUntil.trim())) {
+        nextHoldUntil = localDateTimeToUtcIso(body.holdUntil.trim(), '23:59', tz);
+      } else if (typeof body.holdUntil === 'string') {
+        const parsedDt = new Date(body.holdUntil.trim());
+        if (Number.isNaN(parsedDt.getTime())) {
+          res.status(400).json({ error: 'Invalid holdUntil timestamp' });
+          return;
+        }
+        nextHoldUntil = parsedDt.toISOString();
+      } else {
+        res.status(400).json({ error: 'Invalid holdUntil timestamp' });
+        return;
+      }
+    }
+
     // If modifying a materialized standing occurrence, record exception so re-materialization doesn't overwrite it
     captureCheckpoint(db, `Edit order (${existing.customerName})`);
 
@@ -948,6 +1029,9 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         : nextStatus === 'waitlist'
           ? null
           : existing.preApprovedAt;
+    if (nextStatus === 'waitlist') {
+      nextHoldUntil = null;
+    }
 
     const tx = db.transaction(() => {
       db.prepare(
@@ -964,6 +1048,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
            is_locked = ?,
            notes = ?,
            pre_approved_at = ?,
+           custom_hold_hours = ?,
+           hold_until = ?,
            odoo_updated_after_slot = ?,
            updated_at = ?
          WHERE id = ?`
@@ -980,6 +1066,8 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         nextLocked ? 1 : 0,
         nextNotes,
         nextPreApprovedAt,
+        nextCustomHoldHours,
+        nextHoldUntil,
         clearOdooUpdatedFlag,
         nowIso,
         id
@@ -1099,9 +1187,13 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
 
     db.prepare(
       `UPDATE orders
-       SET slotted_date = ?, status = ?, pre_approved_at = CASE WHEN ? = 'waitlist' THEN NULL ELSE pre_approved_at END, updated_at = ?
+       SET slotted_date = ?,
+           status = ?,
+           pre_approved_at = CASE WHEN ? = 'waitlist' THEN NULL ELSE pre_approved_at END,
+           hold_until = CASE WHEN ? = 'waitlist' THEN NULL ELSE hold_until END,
+           updated_at = ?
        WHERE id = ?`
-    ).run(date, nextStatus, nextStatus, new Date().toISOString(), id);
+    ).run(date, nextStatus, nextStatus, nextStatus, new Date().toISOString(), id);
 
     if (existing.source === 'standing' && existing.standingOrderId && existing.standingOccurrenceDate) {
       db.prepare(
@@ -1114,7 +1206,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     res.json(getOrderById(db, id));
   });
 
-  // Pre-Approve order -> marks status=pre_approved, records pre_approved_at, returns ready-to-copy message
+  // Pre-Approve order -> marks status=pre_approved, records pre_approved_at (and optional custom hold override), returns ready-to-copy message
   router.post('/orders/:id/pre-approve', (req: Request, res: Response) => {
     const id = parsePositiveId(String(req.params.id));
     if (!id) {
@@ -1128,16 +1220,65 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       return;
     }
 
+    const body = req.body ?? {};
+    const settings = dbManager.getSettings();
+    const tz = settings.timezone || config.timezone || DEFAULT_TIMEZONE;
+
+    let nextCustomHoldHours: number | null = existing.customHoldHours ?? null;
+    if (body.customHoldHours !== undefined) {
+      if (body.customHoldHours === null || body.customHoldHours === '') {
+        nextCustomHoldHours = null;
+      } else {
+        const parsed = Number(body.customHoldHours);
+        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 720) {
+          res.status(400).json({ error: 'Custom hold hours must be between 1 and 720' });
+          return;
+        }
+        nextCustomHoldHours = Math.round(parsed);
+      }
+    }
+
+    let nextHoldUntil: string | null = existing.holdUntil ?? null;
+    if (body.holdUntilDate !== undefined) {
+      if (body.holdUntilDate === null || body.holdUntilDate === '') {
+        nextHoldUntil = null;
+      } else if (typeof body.holdUntilDate === 'string' && VALID_DATE_RE.test(body.holdUntilDate.trim())) {
+        nextHoldUntil = localDateTimeToUtcIso(body.holdUntilDate.trim(), '23:59', tz);
+      } else {
+        res.status(400).json({ error: 'Invalid hold-until date format (YYYY-MM-DD)' });
+        return;
+      }
+    } else if (body.holdUntil !== undefined) {
+      if (body.holdUntil === null || body.holdUntil === '') {
+        nextHoldUntil = null;
+      } else if (typeof body.holdUntil === 'string') {
+        const parsedDt = new Date(body.holdUntil.trim());
+        if (Number.isNaN(parsedDt.getTime())) {
+          res.status(400).json({ error: 'Invalid holdUntil timestamp' });
+          return;
+        }
+        nextHoldUntil = parsedDt.toISOString();
+      } else {
+        res.status(400).json({ error: 'Invalid holdUntil timestamp' });
+        return;
+      }
+    }
+
     captureCheckpoint(db, `Pre-approve ${existing.customerName}`);
 
     const nowDate = getNow();
     const nowIso = nowDate.toISOString();
     db.prepare(
-      `UPDATE orders SET status = 'pre_approved', pre_approved_at = COALESCE(pre_approved_at, ?), updated_at = ? WHERE id = ?`
-    ).run(nowIso, nowIso, id);
+      `UPDATE orders
+       SET status = 'pre_approved',
+           pre_approved_at = COALESCE(pre_approved_at, ?),
+           custom_hold_hours = ?,
+           hold_until = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(nowIso, nextCustomHoldHours, nextHoldUntil, nowIso, id);
 
     const updated = getOrderById(db, id)!;
-    const settings = dbManager.getSettings();
     const templates = settings.preApprovalTemplates ?? [];
     const matchedTemplate = selectBestPreApprovalTemplate(templates, updated);
     const message = renderPreApprovalMessage({
@@ -1146,7 +1287,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       items: listTrackedItems(db),
       channels: listPickupChannels(db),
       holdThresholdHours: settings.holdThresholdHours,
-      timezone: settings.timezone || config.timezone || DEFAULT_TIMEZONE,
+      timezone: tz,
       now: nowDate,
       publicSnippetCutoffRules: settings.publicSnippetCutoffRules,
       publicSnippetShowSameDay: settings.publicSnippetShowSameDay,
@@ -1156,6 +1297,90 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       order: updated,
       message,
       selectedTemplateId: matchedTemplate?.id ?? null,
+    });
+  });
+
+  // Extend a pre-approved order's hold either by additional hours (+Nh) or until a specific local date (YYYY-MM-DD)
+  router.post('/orders/:id/extend-hold', (req: Request, res: Response) => {
+    const id = parsePositiveId(String(req.params.id));
+    if (!id) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+    const db = dbManager.db;
+    const existing = getOrderById(db, id);
+    if (!existing) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const untilDateRaw = typeof body.untilDate === 'string' ? body.untilDate.trim() : '';
+    const hasUntilDate = untilDateRaw.length > 0;
+    const hasAddHours =
+      body.addHours !== undefined && body.addHours !== null && body.addHours !== '';
+
+    if (!hasUntilDate && !hasAddHours) {
+      res.status(400).json({ error: 'Provide either addHours or untilDate to extend a hold' });
+      return;
+    }
+
+    const nowDate = getNow();
+    const nowIso = nowDate.toISOString();
+    const settings = dbManager.getSettings();
+    const tz = settings.timezone || config.timezone || DEFAULT_TIMEZONE;
+    const today = getTodayDateKey(tz, nowDate);
+
+    let nextHoldUntil: string;
+    let checkpointLabel: string;
+
+    if (hasUntilDate) {
+      if (!VALID_DATE_RE.test(untilDateRaw)) {
+        res.status(400).json({ error: 'Invalid untilDate format (expected YYYY-MM-DD)' });
+        return;
+      }
+      if (untilDateRaw < today) {
+        res.status(400).json({ error: 'Hold-until date must be today or in the future' });
+        return;
+      }
+      nextHoldUntil = localDateTimeToUtcIso(untilDateRaw, '23:59', tz);
+      checkpointLabel = `Extend hold (${existing.customerName} until ${untilDateRaw})`;
+    } else {
+      const parsedHours = Number(body.addHours);
+      if (!Number.isFinite(parsedHours) || parsedHours < 1 || parsedHours > 720) {
+        res.status(400).json({ error: 'Extension hours must be between 1 and 720' });
+        return;
+      }
+      const safeHours = Math.round(parsedHours);
+      const currentStatus = resolveOrderHoldStatus({
+        status: existing.status,
+        preApprovedAt: existing.preApprovedAt,
+        customHoldHours: existing.customHoldHours,
+        holdUntil: existing.holdUntil,
+        defaultHoldHours: settings.holdThresholdHours,
+        now: nowDate,
+      });
+      const baseMs = Math.max(
+        nowDate.getTime(),
+        currentStatus.expiresAtIso ? new Date(currentStatus.expiresAtIso).getTime() : nowDate.getTime()
+      );
+      nextHoldUntil = new Date(baseMs + safeHours * 3_600_000).toISOString();
+      checkpointLabel = `Extend hold (${existing.customerName} +${safeHours}h)`;
+    }
+
+    captureCheckpoint(db, checkpointLabel);
+
+    db.prepare(
+      `UPDATE orders
+       SET hold_until = ?,
+           pre_approved_at = CASE WHEN status = 'pre_approved' THEN COALESCE(pre_approved_at, ?) ELSE pre_approved_at END,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(nextHoldUntil, nowIso, nowIso, id);
+
+    res.json({
+      order: getOrderById(db, id)!,
+      holdUntil: nextHoldUntil,
     });
   });
 
@@ -1194,7 +1419,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
 
     db.prepare(
       `UPDATE orders
-       SET slotted_date = ?, status = ?, pre_approved_at = ?, updated_at = ?
+       SET slotted_date = ?, status = ?, pre_approved_at = ?, hold_until = NULL, updated_at = ?
        WHERE id = ?`
     ).run(targetDate, nextStatus, nextPreApprovedAt, nowIso, id);
 
@@ -1231,7 +1456,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
 
     db.prepare(
       `UPDATE orders
-       SET status = 'waitlist', slotted_date = NULL, pre_approved_at = NULL, is_locked = 0, updated_at = ?
+       SET status = 'waitlist', slotted_date = NULL, pre_approved_at = NULL, hold_until = NULL, is_locked = 0, updated_at = ?
        WHERE id = ?`
     ).run(new Date().toISOString(), id);
 

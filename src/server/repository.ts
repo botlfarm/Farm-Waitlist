@@ -150,6 +150,8 @@ interface RawOrderRow {
   free_text_pickup: string | null;
   notes: string | null;
   pre_approved_at: string | null;
+  custom_hold_hours?: number | null;
+  hold_until?: string | null;
   standing_order_id: number | null;
   standing_occurrence_date: string | null;
   odoo_quotation_id: number | null;
@@ -271,6 +273,11 @@ function hydrateOrders(db: Database.Database, rows: RawOrderRow[]): OrderRecord[
     freeTextPickup: r.free_text_pickup,
     notes: r.notes,
     preApprovedAt: r.pre_approved_at,
+    customHoldHours:
+      typeof r.custom_hold_hours === 'number' && Number.isFinite(r.custom_hold_hours) && r.custom_hold_hours > 0
+        ? Math.round(r.custom_hold_hours)
+        : null,
+    holdUntil: r.hold_until ?? null,
     standingOrderId: r.standing_order_id,
     standingOccurrenceDate: r.standing_occurrence_date,
     odooQuotationId: r.odoo_quotation_id,

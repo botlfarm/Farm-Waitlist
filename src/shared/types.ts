@@ -165,6 +165,8 @@ export interface OrderRecord {
   freeTextPickup: string | null;
   notes: string | null;
   preApprovedAt: string | null;
+  customHoldHours?: number | null;
+  holdUntil?: string | null;
   standingOrderId: number | null;
   standingOccurrenceDate: string | null;
   odooQuotationId: number | null;

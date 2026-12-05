@@ -396,6 +396,14 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE tracked_items ADD COLUMN public_display_granularity REAL NOT NULL DEFAULT 1;
     `,
   },
+  {
+    version: 12,
+    name: 'add_order_custom_hold',
+    sql: `
+      ALTER TABLE orders ADD COLUMN custom_hold_hours INTEGER;
+      ALTER TABLE orders ADD COLUMN hold_until TEXT;
+    `,
+  },
 ];
 
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
