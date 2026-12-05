@@ -118,6 +118,7 @@ interface OrderDetailDrawerProps {
   onDismissDuplicate?: (orderId: number, otherOrderId: number) => Promise<void>;
   onDeleteOrder: (orderId: number) => Promise<void>;
   onSkipStandingOccurrence: (standingId: number, occurrenceDate: string) => Promise<void>;
+  onEditStandingRule?: (standingId: number, occurrenceDate?: string) => void;
 }
 
 const STATUS_STEPS: Array<{ value: OrderStatus; label: string }> = [
@@ -341,6 +342,7 @@ export function OrderDetailDrawer({
   onDismissDuplicate,
   onDeleteOrder,
   onSkipStandingOccurrence,
+  onEditStandingRule,
 }: OrderDetailDrawerProps) {
   const [customerName, setCustomerName] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
@@ -2072,6 +2074,23 @@ export function OrderDetailDrawer({
                     Restore to Waitlist
                   </button>
                 )}
+                {order.source === 'standing' &&
+                  order.standingOrderId &&
+                  onEditStandingRule && (
+                    <button
+                      type="button"
+                      data-testid="order-edit-standing-rule-btn"
+                      onClick={() =>
+                        onEditStandingRule(
+                          order.standingOrderId!,
+                          order.standingOccurrenceDate ?? undefined
+                        )
+                      }
+                      className="min-h-[38px] whitespace-nowrap rounded-md border border-[#38BDF8]/50 bg-[#1E2730] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]"
+                    >
+                      Edit Standing Rule
+                    </button>
+                  )}
                 {order.source === 'standing' &&
                   order.standingOrderId &&
                   order.standingOccurrenceDate && (

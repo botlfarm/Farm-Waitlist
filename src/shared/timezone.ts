@@ -1,4 +1,4 @@
-import type { IgnoredDateRange } from './types';
+import type { IgnoredDateRange, StandingCadence } from './types';
 
 export const DEFAULT_TIMEZONE = 'America/New_York';
 
@@ -503,4 +503,52 @@ export function compareWaitlistOrders(
   }
 
   return a.id - b.id;
+}
+
+function computeMonthlyOrdinal(ymd: string): number {
+  const dayOfMonth = Number(ymd.split('-')[2]);
+  return Math.floor((dayOfMonth - 1) / 7) + 1; // 1st..5th weekday of month
+}
+
+/**
+ * Generates all occurrence dates for a standing order cadence within [horizonStart, horizonEnd].
+ */
+export function computeStandingOccurrenceDates(
+  standing: { cadence: StandingCadence; weekday: number; startDate: string },
+  horizonStart: string,
+  horizonEnd: string
+): string[] {
+  const effectiveStart = standing.startDate > horizonStart ? standing.startDate : horizonStart;
+  if (effectiveStart > horizonEnd) return [];
+
+  // Find first matching weekday on or after standing.startDate
+  let anchorDate = standing.startDate;
+  while (getIsoWeekday(anchorDate) !== standing.weekday) {
+    anchorDate = addDays(anchorDate, 1);
+  }
+  const anchorOrdinal = computeMonthlyOrdinal(anchorDate);
+
+  const allDates = listDateRange(effectiveStart, horizonEnd);
+  const occurrences: string[] = [];
+
+  for (const date of allDates) {
+    if (getIsoWeekday(date) !== standing.weekday) continue;
+    if (date < anchorDate) continue;
+
+    if (standing.cadence === 'weekly') {
+      occurrences.push(date);
+    } else if (standing.cadence === 'biweekly') {
+      const weeksSince = Math.floor(diffDays(anchorDate, date) / 7);
+      if (weeksSince % 2 === 0) {
+        occurrences.push(date);
+      }
+    } else if (standing.cadence === 'monthly') {
+      const ord = computeMonthlyOrdinal(date);
+      if (ord === anchorOrdinal) {
+        occurrences.push(date);
+      }
+    }
+  }
+
+  return occurrences;
 }

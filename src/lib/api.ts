@@ -462,10 +462,21 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  updateStandingOrder: (id: number, body: Partial<StandingOrder>) =>
+  updateStandingOrder: (
+    id: number,
+    body: Partial<StandingOrder> & {
+      effectiveDate?: string;
+      editingRevisionId?: number;
+    }
+  ) =>
     requestJson<StandingOrder>(`./api/standing-orders/${id}`, {
       method: 'PUT',
       body: JSON.stringify(body),
+    }),
+
+  deleteStandingOrderRevision: (id: number, revisionId: number) =>
+    requestJson<StandingOrder>(`./api/standing-orders/${id}/revisions/${revisionId}`, {
+      method: 'DELETE',
     }),
 
   deleteStandingOrder: (id: number) =>

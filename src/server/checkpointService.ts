@@ -8,6 +8,8 @@ interface CheckpointState {
   mergedOdooLinks?: Record<string, unknown>[];
   dismissedDuplicatePairs?: Record<string, unknown>[];
   dailySupplyEntries: Record<string, unknown>[];
+  standingOrders?: Record<string, unknown>[];
+  standingOrderRevisions?: Record<string, unknown>[];
   standingOrderExceptions: Record<string, unknown>[];
 }
 
@@ -30,6 +32,10 @@ export function captureCheckpoint(
       .all() as Record<string, unknown>[],
     dailySupplyEntries: db
       .prepare('SELECT * FROM daily_supply_entries')
+      .all() as Record<string, unknown>[],
+    standingOrders: db.prepare('SELECT * FROM standing_orders').all() as Record<string, unknown>[],
+    standingOrderRevisions: db
+      .prepare('SELECT * FROM standing_order_revisions')
       .all() as Record<string, unknown>[],
     standingOrderExceptions: db
       .prepare('SELECT * FROM standing_order_exceptions')
@@ -111,6 +117,15 @@ export function restoreCheckpointById(
     db.prepare('DELETE FROM orders').run();
     db.prepare('DELETE FROM daily_supply_entries').run();
     db.prepare('DELETE FROM standing_order_exceptions').run();
+
+    if (Array.isArray(state.standingOrders)) {
+      db.prepare('DELETE FROM standing_order_revisions').run();
+      db.prepare('DELETE FROM standing_orders').run();
+      insertRows(db, 'standing_orders', state.standingOrders);
+      if (Array.isArray(state.standingOrderRevisions)) {
+        insertRows(db, 'standing_order_revisions', state.standingOrderRevisions);
+      }
+    }
 
     insertRows(db, 'orders', state.orders);
     insertRows(db, 'order_items', state.orderItems);

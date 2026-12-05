@@ -192,6 +192,21 @@ export interface StandingOrderItemLine {
   quantity: number;
 }
 
+export interface StandingOrderRevision {
+  id: number;
+  standingOrderId: number;
+  effectiveDate: string; // YYYY-MM-DD (inclusive)
+  customerName: string;
+  customerContact: string | null;
+  pickupChannelId: number | null;
+  cadence: StandingCadence;
+  weekday: number; // 1 = Mon .. 7 = Sun
+  notes: string | null;
+  items: StandingOrderItemLine[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StandingOrder {
   id: number;
   customerName: string;
@@ -203,6 +218,7 @@ export interface StandingOrder {
   isActive: boolean;
   notes: string | null;
   items: StandingOrderItemLine[];
+  scheduledChanges?: StandingOrderRevision[];
   createdAt: string;
   updatedAt: string;
 }

@@ -404,6 +404,31 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE orders ADD COLUMN hold_until TEXT;
     `,
   },
+  {
+    version: 13,
+    name: 'add_standing_order_revisions',
+    sql: `
+      CREATE TABLE IF NOT EXISTS standing_order_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        standing_order_id INTEGER NOT NULL,
+        effective_date TEXT NOT NULL,
+        customer_name TEXT NOT NULL,
+        customer_contact TEXT,
+        pickup_channel_id INTEGER,
+        cadence TEXT NOT NULL DEFAULT 'weekly' CHECK (cadence IN ('weekly', 'biweekly', 'monthly')),
+        weekday INTEGER NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+        notes TEXT,
+        items_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (standing_order_id) REFERENCES standing_orders(id) ON DELETE CASCADE,
+        FOREIGN KEY (pickup_channel_id) REFERENCES pickup_channels(id) ON DELETE SET NULL,
+        UNIQUE (standing_order_id, effective_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_standing_revisions_lookup
+        ON standing_order_revisions(standing_order_id, effective_date);
+    `,
+  },
 ];
 
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');

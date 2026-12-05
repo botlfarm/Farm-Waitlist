@@ -37,6 +37,7 @@ import {
 } from '../../src/shared/supplyEngine';
 import {
   addDays,
+  computeStandingOccurrenceDates,
   diffDays,
   formatAgingBadge,
   formatDateKeyInTimezone,
@@ -1171,5 +1172,43 @@ describe('Shared Timezone & Date Utility Unit Tests', () => {
     expect(extendedPastPickupCutoff.isExpired).toBe(false);
     expect(extendedPastPickupCutoff.cappedByOrderCutoff).toBe(false);
     expect(extendedPastPickupCutoff.deadlineLabel).toBe('Sat, Dec 5 at 5:00 PM');
+  });
+
+  it('computes standing order occurrence dates across weekly, biweekly (preserving anchor parity), and monthly cadences', () => {
+    expect(
+      computeStandingOccurrenceDates(
+        { cadence: 'weekly', weekday: 6, startDate: '2026-12-01' },
+        '2026-12-05',
+        '2026-12-26'
+      )
+    ).toEqual(['2026-12-05', '2026-12-12', '2026-12-19', '2026-12-26']);
+
+    // Biweekly anchored on Nov 7 (Sat): Nov 7, Nov 21, Dec 5, Dec 19, Jan 2
+    // Even when horizonStart starts on an off-week (Dec 10), parity stays anchored to Nov 7!
+    expect(
+      computeStandingOccurrenceDates(
+        { cadence: 'biweekly', weekday: 6, startDate: '2026-11-07' },
+        '2026-12-10',
+        '2027-01-05'
+      )
+    ).toEqual(['2026-12-19', '2027-01-02']);
+
+    // Monthly anchored on 1st Saturday of Nov 2026 (Nov 7) -> 1st Saturday of Dec (Dec 5) & Jan (Jan 2)
+    expect(
+      computeStandingOccurrenceDates(
+        { cadence: 'monthly', weekday: 6, startDate: '2026-11-07' },
+        '2026-12-01',
+        '2027-01-31'
+      )
+    ).toEqual(['2026-12-05', '2027-01-02']);
+
+    // Returns empty when startDate is beyond horizonEnd
+    expect(
+      computeStandingOccurrenceDates(
+        { cadence: 'weekly', weekday: 5, startDate: '2027-02-01' },
+        '2026-12-01',
+        '2026-12-31'
+      )
+    ).toEqual([]);
   });
 });

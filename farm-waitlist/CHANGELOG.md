@@ -2,6 +2,12 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-05 11:40
+
+### Added
+
+- **Modify Standing Orders with Effective Date Selection**: added an **Edit** modal on the **Standing Orders** page (plus an **Edit Standing Rule** shortcut inside any standing order's **Order Detail Drawer**) so you can adjust recurring quantities, items, cadence (`Weekly` / `Bi-Weekly` / `Monthly`), pickup day, pickup channel, customer details, or notes and choose exactly when the change takes effect (**Immediately (Today)**, quick-pick upcoming occurrences, or any custom future date). Future-dated changes preserve earlier calendar slots on the current rule, display as editable/cancellable scheduled changes on the rule card, promote automatically on the effective date, and support 1-click Undo.
+
 ## 2026-12-05 09:05
 
 ### Fixed

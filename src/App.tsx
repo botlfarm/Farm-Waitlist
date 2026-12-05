@@ -65,6 +65,10 @@ export default function App() {
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [backupPreviewBusy, setBackupPreviewBusy] = useState(false);
   const [confirmRestorePreview, setConfirmRestorePreview] = useState(false);
+  const [standingEditTarget, setStandingEditTarget] = useState<{
+    standingOrderId: number;
+    effectiveDate?: string;
+  } | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const showToast = useCallback((message: string, kind: 'info' | 'error' = 'info') => {
@@ -624,20 +628,40 @@ export default function App() {
               standingOrders={workspace.standingOrders}
               odooConfigured={workspace.odooStatus.configured}
               readOnly={isBackupPreviewActive}
+              initialEditTarget={standingEditTarget}
+              onClearInitialEditTarget={() => setStandingEditTarget(null)}
               onCreate={async (payload) => {
                 await api.createStandingOrder(payload);
                 await refreshWorkspace();
                 showToast('Standing recurring order created');
               }}
+              onUpdate={async (id, payload) => {
+                await api.updateStandingOrder(id, payload);
+                await refreshWorkspace();
+                showToast(
+                  payload.effectiveDate > workspace.today
+                    ? `Standing order change scheduled for ${formatDateNoYear(payload.effectiveDate)} (Undo available)`
+                    : 'Standing order updated (Undo available)'
+                );
+              }}
+              onDeleteRevision={async (standingId, revisionId) => {
+                await api.deleteStandingOrderRevision(standingId, revisionId);
+                await refreshWorkspace();
+                showToast('Scheduled standing order change cancelled (Undo available)');
+              }}
               onToggleActive={async (rule) => {
                 await api.updateStandingOrder(rule.id, { isActive: !rule.isActive });
                 await refreshWorkspace();
-                showToast(rule.isActive ? 'Standing order paused' : 'Standing order resumed');
+                showToast(
+                  rule.isActive
+                    ? 'Standing order paused (Undo available)'
+                    : 'Standing order resumed (Undo available)'
+                );
               }}
               onDelete={async (id) => {
                 await api.deleteStandingOrder(id);
                 await refreshWorkspace();
-                showToast('Standing order deleted');
+                showToast('Standing order deleted (Undo available)');
               }}
             />
           )}
@@ -837,6 +861,14 @@ export default function App() {
               await refreshWorkspace();
               showToast(`Skipped standing occurrence on ${occDate}`);
               setSelectedOrderId(null);
+            }}
+            onEditStandingRule={(standingId, occDate) => {
+              setSelectedOrderId(null);
+              setStandingEditTarget({
+                standingOrderId: standingId,
+                effectiveDate: occDate && occDate >= workspace.today ? occDate : workspace.today,
+              });
+              setActiveTab('standing');
             }}
           />
 

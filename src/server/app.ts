@@ -124,6 +124,7 @@ const AVAILABILITY_MUTATION_ROUTES: Array<{ method: string; pattern: RegExp }> =
   { method: 'POST', pattern: /^\/standing-orders$/ },
   { method: 'PUT', pattern: /^\/standing-orders\/\d+$/ },
   { method: 'DELETE', pattern: /^\/standing-orders\/\d+$/ },
+  { method: 'DELETE', pattern: /^\/standing-orders\/\d+\/revisions\/\d+$/ },
   { method: 'POST', pattern: /^\/standing-orders\/\d+\/skip$/ },
   { method: 'POST', pattern: /^\/checkpoints\/undo$/ },
   { method: 'POST', pattern: /^\/checkpoints\/\d+\/restore$/ },
@@ -2116,50 +2117,217 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     }
 
     const body = req.body ?? {};
+    const { today, endDate } = getHorizon();
+    const editingRevisionId =
+      body.editingRevisionId !== undefined && body.editingRevisionId !== null && body.editingRevisionId !== ''
+        ? parsePositiveId(String(body.editingRevisionId))
+        : null;
+
+    const editingRevision = editingRevisionId
+      ? (existing.scheduledChanges ?? []).find((r) => r.id === editingRevisionId) ?? null
+      : null;
+
+    if (editingRevisionId && !editingRevision) {
+      res.status(404).json({ error: 'Scheduled standing order change not found' });
+      return;
+    }
+
+    const baseSource = editingRevision ?? existing;
+
     const customerName =
-      typeof body.customerName === 'string' && body.customerName.trim()
+      typeof body.customerName === 'string'
         ? body.customerName.trim()
-        : existing.customerName;
-    const cadence = VALID_CADENCES.includes(body.cadence) ? body.cadence : existing.cadence;
+        : baseSource.customerName;
+    if (!customerName) {
+      res.status(400).json({ error: 'Customer name is required' });
+      return;
+    }
+
+    const cadence =
+      body.cadence !== undefined
+        ? VALID_CADENCES.includes(body.cadence)
+          ? (body.cadence as StandingCadence)
+          : null
+        : baseSource.cadence;
+    if (!cadence) {
+      res.status(400).json({ error: 'Invalid cadence (expected weekly, biweekly, or monthly)' });
+      return;
+    }
+
     const weekday =
-      body.weekday !== undefined && Number.isInteger(Number(body.weekday))
-        ? Number(body.weekday)
-        : existing.weekday;
-    const startDate =
-      typeof body.startDate === 'string' && VALID_DATE_RE.test(body.startDate)
-        ? body.startDate
-        : existing.startDate;
-    const isActive = typeof body.isActive === 'boolean' ? body.isActive : existing.isActive;
-    const items = Array.isArray(body.items) ? sanitizeOrderItems(body.items) : existing.items;
+      body.weekday !== undefined ? Number(body.weekday) : baseSource.weekday;
+    if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7) {
+      res.status(400).json({ error: 'Weekday must be 1 (Mon) through 7 (Sun)' });
+      return;
+    }
+
+    const items = Array.isArray(body.items) ? sanitizeOrderItems(body.items) : baseSource.items;
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Add at least one Tracked Item' });
+      return;
+    }
+
     const pickupChannelId =
       body.pickupChannelId === null || body.pickupChannelId === ''
         ? null
         : body.pickupChannelId !== undefined
           ? parsePositiveId(String(body.pickupChannelId))
-          : existing.pickupChannelId;
+          : baseSource.pickupChannelId;
 
-    db.prepare(
-      `UPDATE standing_orders SET
-         customer_name = ?, customer_contact = ?, pickup_channel_id = ?, cadence = ?,
-         weekday = ?, start_date = ?, is_active = ?, notes = ?, items_json = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      customerName,
+    const customerContact =
       body.customerContact !== undefined
         ? body.customerContact
           ? String(body.customerContact).trim()
           : null
-        : existing.customerContact,
-      pickupChannelId,
-      cadence,
-      weekday,
-      startDate,
-      isActive ? 1 : 0,
-      body.notes !== undefined ? (body.notes ? String(body.notes).trim() : null) : existing.notes,
-      JSON.stringify(items),
-      new Date().toISOString(),
-      id
+        : baseSource.customerContact;
+
+    const notes =
+      body.notes !== undefined
+        ? body.notes
+          ? String(body.notes).trim()
+          : null
+        : baseSource.notes;
+
+    const isActive = typeof body.isActive === 'boolean' ? body.isActive : existing.isActive;
+
+    const rawEffectiveDate =
+      typeof body.effectiveDate === 'string' ? body.effectiveDate.trim() : '';
+    const hasEffectiveDate = rawEffectiveDate.length > 0;
+    if (hasEffectiveDate) {
+      if (!VALID_DATE_RE.test(rawEffectiveDate)) {
+        res.status(400).json({ error: 'Invalid effectiveDate format (expected YYYY-MM-DD)' });
+        return;
+      }
+      if (rawEffectiveDate < today) {
+        res.status(400).json({ error: 'Effective date cannot be in the past' });
+        return;
+      }
+    }
+
+    const isFutureScheduledChange =
+      hasEffectiveDate && rawEffectiveDate > today && rawEffectiveDate > existing.startDate;
+    const nowIso = new Date().toISOString();
+
+    if (isFutureScheduledChange) {
+      captureCheckpoint(
+        db,
+        `Schedule standing order change (${customerName} from ${rawEffectiveDate})`
+      );
+
+      const tx = db.transaction(() => {
+        if (editingRevision) {
+          db.prepare(
+            'DELETE FROM standing_order_revisions WHERE id = ? AND standing_order_id = ?'
+          ).run(editingRevision.id, id);
+        }
+        db.prepare(
+          `INSERT INTO standing_order_revisions (
+             standing_order_id, effective_date, customer_name, customer_contact,
+             pickup_channel_id, cadence, weekday, notes, items_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(standing_order_id, effective_date) DO UPDATE SET
+             customer_name = excluded.customer_name,
+             customer_contact = excluded.customer_contact,
+             pickup_channel_id = excluded.pickup_channel_id,
+             cadence = excluded.cadence,
+             weekday = excluded.weekday,
+             notes = excluded.notes,
+             items_json = excluded.items_json,
+             updated_at = excluded.updated_at`
+        ).run(
+          id,
+          rawEffectiveDate,
+          customerName,
+          customerContact,
+          pickupChannelId,
+          cadence,
+          weekday,
+          notes,
+          JSON.stringify(items),
+          nowIso,
+          nowIso
+        );
+      });
+      tx();
+    } else {
+      const onlyActiveToggle =
+        Object.keys(body).length === 1 && typeof body.isActive === 'boolean';
+      captureCheckpoint(
+        db,
+        onlyActiveToggle
+          ? `${isActive ? 'Resume' : 'Pause'} standing order (${existing.customerName})`
+          : `Update standing order (${customerName})`
+      );
+
+      const timingChanged = cadence !== existing.cadence || weekday !== existing.weekday;
+      let nextStartDate = existing.startDate;
+      if (hasEffectiveDate) {
+        if (rawEffectiveDate <= existing.startDate || timingChanged) {
+          nextStartDate = rawEffectiveDate;
+        }
+      } else if (typeof body.startDate === 'string' && VALID_DATE_RE.test(body.startDate)) {
+        nextStartDate = body.startDate;
+      }
+
+      const tx = db.transaction(() => {
+        if (editingRevision) {
+          db.prepare(
+            'DELETE FROM standing_order_revisions WHERE id = ? AND standing_order_id = ?'
+          ).run(editingRevision.id, id);
+        }
+        db.prepare(
+          `UPDATE standing_orders SET
+             customer_name = ?, customer_contact = ?, pickup_channel_id = ?, cadence = ?,
+             weekday = ?, start_date = ?, is_active = ?, notes = ?, items_json = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(
+          customerName,
+          customerContact,
+          pickupChannelId,
+          cadence,
+          weekday,
+          nextStartDate,
+          isActive ? 1 : 0,
+          notes,
+          JSON.stringify(items),
+          nowIso,
+          id
+        );
+      });
+      tx();
+    }
+
+    materializeStandingOrders(db, today, endDate);
+    res.json(listStandingOrders(db).find((s) => s.id === id));
+  });
+
+  router.delete('/standing-orders/:id/revisions/:revisionId', (req: Request, res: Response) => {
+    const id = parsePositiveId(String(req.params.id));
+    const revisionId = parsePositiveId(String(req.params.revisionId));
+    if (!id || !revisionId) {
+      res.status(400).json({ error: 'Invalid standing order or revision ID' });
+      return;
+    }
+    const db = dbManager.db;
+    const existing = listStandingOrders(db).find((s) => s.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'Standing order not found' });
+      return;
+    }
+    const rev = (existing.scheduledChanges ?? []).find((r) => r.id === revisionId);
+    if (!rev) {
+      res.status(404).json({ error: 'Scheduled change not found' });
+      return;
+    }
+
+    captureCheckpoint(
+      db,
+      `Cancel scheduled standing change (${existing.customerName} on ${rev.effectiveDate})`
     );
+
+    db.prepare(
+      'DELETE FROM standing_order_revisions WHERE id = ? AND standing_order_id = ?'
+    ).run(revisionId, id);
 
     const { today, endDate } = getHorizon();
     materializeStandingOrders(db, today, endDate);
@@ -2173,6 +2341,10 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       return;
     }
     const db = dbManager.db;
+    const existing = listStandingOrders(db).find((s) => s.id === id);
+    if (existing) {
+      captureCheckpoint(db, `Delete standing order (${existing.customerName})`);
+    }
     const { today } = getHorizon();
     const tx = db.transaction(() => {
       db.prepare(

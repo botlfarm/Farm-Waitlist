@@ -4073,6 +4073,186 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       });
     });
   });
+
+  it('modifies a standing order (quantity & timing) with a chosen effective date, cancels scheduled changes, and jumps from OrderDetailDrawer', async () => {
+    const user = userEvent.setup();
+    const standingRule = {
+      id: 77,
+      customerName: 'Oak Street Bakery',
+      customerContact: '555-0144',
+      pickupChannelId: 1,
+      cadence: 'weekly' as 'weekly' | 'biweekly' | 'monthly',
+      weekday: 2, // Tuesday
+      startDate: '2026-11-17',
+      isActive: true,
+      notes: 'Side entrance',
+      items: [{ trackedItemId: 1, quantity: 4 }],
+      scheduledChanges: [] as Array<{
+        id: number;
+        standingOrderId: number;
+        effectiveDate: string;
+        customerName: string;
+        customerContact: string | null;
+        pickupChannelId: number | null;
+        cadence: 'weekly' | 'biweekly' | 'monthly';
+        weekday: number;
+        notes: string | null;
+        items: Array<{ trackedItemId: number; quantity: number }>;
+        createdAt: string;
+        updatedAt: string;
+      }>,
+      createdAt: '2026-11-17T10:00:00.000Z',
+      updatedAt: '2026-11-17T10:00:00.000Z',
+    };
+
+    const standingInstance: OrderRecord = {
+      id: 501,
+      source: 'standing',
+      status: 'slotted',
+      timingType: 'specific_date',
+      requestedDate: '2026-11-24',
+      slottedDate: '2026-11-24',
+      isLocked: true,
+      customerName: 'Oak Street Bakery',
+      customerNameOverridden: false,
+      customerEmail: null,
+      customerPhone: '555-0144',
+      pickupChannelId: 1,
+      freeTextPickup: null,
+      notes: 'Side entrance',
+      preApprovedAt: null,
+      standingOrderId: 77,
+      standingOccurrenceDate: '2026-11-24',
+      odooQuotationId: null,
+      odooQuotationName: null,
+      odooPartnerId: null,
+      odooCreatedAtLocal: null,
+      odooRawNotes: null,
+      odooRawLines: [],
+      odooUpdatedAfterSlot: false,
+      odooMissingFlagged: false,
+      odooSuggestedConfirmed: null,
+      items: [{ trackedItemId: 1, quantity: 4 }],
+      chatter: [],
+      createdAt: '2026-11-17T10:00:00.000Z',
+      updatedAt: '2026-11-17T10:00:00.000Z',
+    };
+
+    const ws = makeBaseWorkspace();
+    ws.standingOrders = [standingRule];
+    ws.orders = [...ws.orders, standingInstance];
+
+    const putCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const deleteRevCalls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input === './api/standing-orders/77' && method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          putCalls.push({ url: input, body });
+          const effDate = String(body.effectiveDate ?? ws.today);
+          if (effDate > ws.today) {
+            standingRule.scheduledChanges = [
+              {
+                id: 901,
+                standingOrderId: 77,
+                effectiveDate: effDate,
+                customerName: String(body.customerName ?? standingRule.customerName),
+                customerContact: (body.customerContact as string | null) ?? null,
+                pickupChannelId: (body.pickupChannelId as number | null) ?? null,
+                cadence: (body.cadence as 'weekly' | 'biweekly' | 'monthly') ?? standingRule.cadence,
+                weekday: Number(body.weekday ?? standingRule.weekday),
+                notes: (body.notes as string | null) ?? null,
+                items: body.items as Array<{ trackedItemId: number; quantity: number }>,
+                createdAt: '2026-11-23T12:00:00.000Z',
+                updatedAt: '2026-11-23T12:00:00.000Z',
+              },
+            ];
+          } else {
+            standingRule.cadence =
+              (body.cadence as 'weekly' | 'biweekly' | 'monthly') ?? standingRule.cadence;
+            standingRule.weekday = Number(body.weekday ?? standingRule.weekday);
+            standingRule.items = body.items as Array<{ trackedItemId: number; quantity: number }>;
+          }
+          return new Response(JSON.stringify(standingRule), { status: 200 });
+        }
+        if (input === './api/standing-orders/77/revisions/901' && method === 'DELETE') {
+          deleteRevCalls.push(input);
+          standingRule.scheduledChanges = [];
+          return new Response(JSON.stringify(standingRule), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    render(<App />);
+
+    // 1. Click standing order chip 501 on calendar -> click "Edit Standing Rule" -> opens modal pre-filled with 2026-11-24
+    await user.click(await screen.findByTestId('order-chip-501'));
+    await user.click(await screen.findByTestId('order-edit-standing-rule-btn'));
+
+    expect(await screen.findByTestId('standing-edit-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('standing-edit-effective-date-input')).toHaveValue('2026-11-24');
+
+    // 2. Change quantity 4 -> 8, switch cadence to Bi-Weekly and weekday to Fri, and schedule for 2026-12-05
+    fireEvent.change(screen.getByTestId('standing-edit-effective-date-input'), {
+      target: { value: '2026-12-05' },
+    });
+    await user.selectOptions(screen.getByTestId('standing-edit-cadence-select'), 'biweekly');
+    await user.selectOptions(screen.getByTestId('standing-edit-weekday-select'), '5');
+    const qtyInput = screen.getByTestId('standing-edit-item-qty-0');
+    await user.clear(qtyInput);
+    await user.type(qtyInput, '8');
+
+    await user.click(screen.getByTestId('standing-edit-save-btn'));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(1);
+      expect(putCalls[0].body).toMatchObject({
+        effectiveDate: '2026-12-05',
+        cadence: 'biweekly',
+        weekday: 5,
+        items: [{ trackedItemId: 1, quantity: 8 }],
+      });
+    });
+
+    // Scheduled change strip appears on rule 77
+    expect(await screen.findByTestId('standing-revision-901')).toHaveTextContent(
+      'Starting Sat, Dec 5:'
+    );
+
+    // 3. Cancel the scheduled future change
+    await user.click(screen.getByTestId('standing-revision-delete-901'));
+    await waitFor(() => {
+      expect(deleteRevCalls).toEqual(['./api/standing-orders/77/revisions/901']);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('standing-revision-901')).not.toBeInTheDocument();
+    });
+
+    // 4. Click Edit on rule 77 directly, choose Immediately (Today), update qty to 6, and save
+    await user.click(screen.getByTestId('standing-edit-77'));
+    expect(await screen.findByTestId('standing-edit-modal')).toBeInTheDocument();
+    await user.click(screen.getByTestId('standing-edit-eff-today-btn'));
+    expect(screen.getByTestId('standing-edit-effective-date-input')).toHaveValue('2026-11-23');
+    const qtyInput2 = screen.getByTestId('standing-edit-item-qty-0');
+    await user.clear(qtyInput2);
+    await user.type(qtyInput2, '6');
+    await user.click(screen.getByTestId('standing-edit-save-btn'));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(2);
+      expect(putCalls[1].body).toMatchObject({
+        effectiveDate: '2026-11-23',
+        items: [{ trackedItemId: 1, quantity: 6 }],
+      });
+    });
+  });
 });
 
 

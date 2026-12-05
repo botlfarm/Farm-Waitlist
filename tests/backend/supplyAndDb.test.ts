@@ -69,7 +69,7 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const mgr = new DatabaseManager(dbPath, backupDir);
     const res = await mgr.init('America/New_York');
 
-    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     expect(res.preMigrateBackup).toBeNull();
     expect(listTrackedItems(mgr.db)).toHaveLength(0);
     expect(listPickupChannels(mgr.db)).toHaveLength(0);
@@ -87,15 +87,15 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const extendedMigrations: Migration[] = [
       ...MIGRATIONS,
       {
-        version: 13,
+        version: 14,
         name: 'add_test_marker_table',
-        sql: 'CREATE TABLE IF NOT EXISTS migration_v13_test (id INTEGER PRIMARY KEY);',
+        sql: 'CREATE TABLE IF NOT EXISTS migration_v14_test (id INTEGER PRIMARY KEY);',
       },
     ];
 
     const mgr2 = new DatabaseManager(dbPath, backupDir, extendedMigrations);
     const res = await mgr2.init('America/New_York');
-    expect(res.appliedVersions).toEqual([13]);
+    expect(res.appliedVersions).toEqual([14]);
     expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
     expect(fs.existsSync(path.join(backupDir, res.preMigrateBackup!))).toBe(true);
     mgr2.close();
@@ -3293,6 +3293,220 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       const released = (await releaseRes.json()) as { status: string; holdUntil: string | null };
       expect(released.status).toBe('waitlist');
       expect(released.holdUntil).toBeNull();
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
+
+  it('modifies standing orders (quantity, cadence, weekday, items) immediately or on a future effectiveDate with revision promotion, cancellation, and Undo', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    // Fixed clock: Sat, Dec 5, 2026 at 1:00 PM EST (18:00Z)
+    let currentNow = new Date('2026-12-05T18:00:00.000Z');
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => currentNow,
+    });
+    const server = app.listen(0);
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      const itemRes = await fetch(`http://127.0.0.1:${port}/api/items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Standard Eggs',
+          unitLabel: 'dozens',
+          supplyMode: 'continuous',
+          defaultDailyProduction: 20,
+          globalSafetyBuffer: 0,
+        }),
+      });
+      const eggs = (await itemRes.json()) as { id: number };
+
+      // 1. Create a weekly Saturday standing order for 4 dozen starting Nov 28, 2026
+      const createRes = await fetch(`http://127.0.0.1:${port}/api/standing-orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Oak Street Bakery',
+          customerContact: '555-0144',
+          cadence: 'weekly',
+          weekday: 6, // Saturday
+          startDate: '2026-11-28',
+          isActive: true,
+          items: [{ trackedItemId: eggs.id, quantity: 4 }],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { id: number };
+
+      // Also insert a past confirmed occurrence on Nov 28 (must NEVER be modified)
+      mgr.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, requested_date, slotted_date, is_locked, customer_name, standing_order_id, standing_occurrence_date, created_at, updated_at)
+           VALUES ('standing', 'confirmed', 'specific_date', '2026-11-28', '2026-11-28', 1, 'Oak Street Bakery', ?, '2026-11-28', ?, ?)`
+        )
+        .run(created.id, currentNow.toISOString(), currentNow.toISOString());
+      const pastOrderRow = mgr.db
+        .prepare(`SELECT id FROM orders WHERE standing_occurrence_date = '2026-11-28'`)
+        .get() as { id: number };
+      mgr.db
+        .prepare('INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, ?)')
+        .run(pastOrderRow.id, eggs.id, 4);
+
+      const getStandingOrderLines = () =>
+        listAllOrders(mgr.db)
+          .filter((o) => o.standingOrderId === created.id)
+          .sort((a, b) => (a.slottedDate ?? '').localeCompare(b.slottedDate ?? ''))
+          .map((o) => ({
+            date: o.slottedDate,
+            status: o.status,
+            qty: o.items[0]?.quantity ?? 0,
+          }));
+
+      // Initial materialized slots: Nov 28 (4), Dec 5 (4), Dec 12 (4), Dec 19 (4), ...
+      const initialLines = getStandingOrderLines();
+      expect(initialLines.find((l) => l.date === '2026-12-05')?.qty).toBe(4);
+      expect(initialLines.find((l) => l.date === '2026-12-12')?.qty).toBe(4);
+      expect(initialLines.find((l) => l.date === '2026-12-19')?.qty).toBe(4);
+
+      // 2. Reject past effectiveDate with 400
+      const pastEffRes = await fetch(`http://127.0.0.1:${port}/api/standing-orders/${created.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          effectiveDate: '2026-12-01',
+          items: [{ trackedItemId: eggs.id, quantity: 6 }],
+        }),
+      });
+      expect(pastEffRes.status).toBe(400);
+
+      // 3. Immediate quantity change (effectiveDate = today 2026-12-05): updates today & future slotted instances in-place, leaves Nov 28 untouched!
+      const immRes = await fetch(`http://127.0.0.1:${port}/api/standing-orders/${created.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          effectiveDate: '2026-12-05',
+          items: [{ trackedItemId: eggs.id, quantity: 6 }],
+        }),
+      });
+      expect(immRes.status).toBe(200);
+      const afterImm = getStandingOrderLines();
+      expect(afterImm.find((l) => l.date === '2026-11-28')?.qty).toBe(4);
+      expect(afterImm.find((l) => l.date === '2026-12-05')?.qty).toBe(6);
+      expect(afterImm.find((l) => l.date === '2026-12-12')?.qty).toBe(6);
+      expect(afterImm.find((l) => l.date === '2026-12-19')?.qty).toBe(6);
+
+      // 4. Schedule a FUTURE change starting 2026-12-18 (Friday): switch to Weekly on Friday with 9 dozen!
+      const schedRes = await fetch(`http://127.0.0.1:${port}/api/standing-orders/${created.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          effectiveDate: '2026-12-18',
+          cadence: 'weekly',
+          weekday: 5, // Friday
+          items: [{ trackedItemId: eggs.id, quantity: 9 }],
+        }),
+      });
+      expect(schedRes.status).toBe(200);
+      const schedBody = (await schedRes.json()) as {
+        weekday: number;
+        items: Array<{ quantity: number }>;
+        scheduledChanges: Array<{ id: number; effectiveDate: string; weekday: number; items: Array<{ quantity: number }> }>;
+      };
+      // Base rule still reflects current active rule (Sat, 6 doz) until Dec 18
+      expect(schedBody.weekday).toBe(6);
+      expect(schedBody.items[0].quantity).toBe(6);
+      expect(schedBody.scheduledChanges).toHaveLength(1);
+      expect(schedBody.scheduledChanges[0].effectiveDate).toBe('2026-12-18');
+      expect(schedBody.scheduledChanges[0].weekday).toBe(5);
+      expect(schedBody.scheduledChanges[0].items[0].quantity).toBe(9);
+
+      // Calendar now shows Dec 5 & Dec 12 on Saturday (6 doz), then switches to Fri Dec 18 & Fri Dec 25 (9 doz) with Sat Dec 19 removed!
+      const afterSched = getStandingOrderLines();
+      expect(afterSched.find((l) => l.date === '2026-12-05')?.qty).toBe(6);
+      expect(afterSched.find((l) => l.date === '2026-12-12')?.qty).toBe(6);
+      expect(afterSched.find((l) => l.date === '2026-12-19')).toBeUndefined();
+      expect(afterSched.find((l) => l.date === '2026-12-18')?.qty).toBe(9);
+      expect(afterSched.find((l) => l.date === '2026-12-25')?.qty).toBe(9);
+
+      // 5. Undo reverts the scheduled future change and restores Sat Dec 19 (6 doz)!
+      const undoRes = await fetch(`http://127.0.0.1:${port}/api/checkpoints/undo`, {
+        method: 'POST',
+      });
+      expect(undoRes.status).toBe(200);
+      const afterUndo = getStandingOrderLines();
+      expect(afterUndo.find((l) => l.date === '2026-12-18')).toBeUndefined();
+      expect(afterUndo.find((l) => l.date === '2026-12-19')?.qty).toBe(6);
+
+      // 6. Re-schedule for 2026-12-18, then cancel via DELETE /revisions/:revId
+      const schedAgain = await fetch(`http://127.0.0.1:${port}/api/standing-orders/${created.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          effectiveDate: '2026-12-18',
+          cadence: 'weekly',
+          weekday: 5,
+          items: [{ trackedItemId: eggs.id, quantity: 9 }],
+        }),
+      });
+      const schedAgainBody = (await schedAgain.json()) as {
+        scheduledChanges: Array<{ id: number }>;
+      };
+      const revId = schedAgainBody.scheduledChanges[0].id;
+
+      const cancelRevRes = await fetch(
+        `http://127.0.0.1:${port}/api/standing-orders/${created.id}/revisions/${revId}`,
+        { method: 'DELETE' }
+      );
+      expect(cancelRevRes.status).toBe(200);
+      const cancelRevBody = (await cancelRevRes.json()) as {
+        scheduledChanges: Array<{ id: number }>;
+      };
+      expect(cancelRevBody.scheduledChanges).toHaveLength(0);
+      expect(getStandingOrderLines().find((l) => l.date === '2026-12-19')?.qty).toBe(6);
+
+      // 7. Re-schedule for 2026-12-18 and advance clock to Dec 18 -> revision automatically promotes into active rule!
+      await fetch(`http://127.0.0.1:${port}/api/standing-orders/${created.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          effectiveDate: '2026-12-18',
+          cadence: 'weekly',
+          weekday: 5,
+          items: [{ trackedItemId: eggs.id, quantity: 9 }],
+        }),
+      });
+
+      currentNow = new Date('2026-12-18T15:00:00.000Z');
+      const wsOnEffDate = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        standingOrders: Array<{
+          id: number;
+          weekday: number;
+          items: Array<{ quantity: number }>;
+          scheduledChanges?: Array<{ id: number }>;
+        }>;
+      };
+      const promoted = wsOnEffDate.standingOrders.find((s) => s.id === created.id)!;
+      expect(promoted.weekday).toBe(5);
+      expect(promoted.items[0].quantity).toBe(9);
+      expect(promoted.scheduledChanges ?? []).toHaveLength(0);
+      // Historical Dec 12 order stays 6 doz on Saturday!
+      expect(getStandingOrderLines().find((l) => l.date === '2026-12-12')?.qty).toBe(6);
     } finally {
       server.close();
       mgr.close();
