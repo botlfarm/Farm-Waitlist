@@ -405,67 +405,6 @@ export function formatAgingBadge(hours: number): string {
   return `Waiting ${days}d`;
 }
 
-export interface OrderHoldStatus {
-  effectiveHoldHours: number;
-  expiresAtIso: string | null;
-  isExpired: boolean;
-  isCustomHold: boolean;
-  hasExplicitHoldUntil: boolean;
-  hoursRemaining: number | null;
-}
-
-/**
- * Single source of truth for evaluating a pre-approved order's hold deadline and expiration,
- * accounting for per-order `customHoldHours` and explicit `holdUntil` extensions.
- */
-export function resolveOrderHoldStatus(params: {
-  status: string;
-  preApprovedAt: string | null;
-  customHoldHours?: number | null;
-  holdUntil?: string | null;
-  defaultHoldHours?: number;
-  now?: Date;
-}): OrderHoldStatus {
-  const safeDefault =
-    typeof params.defaultHoldHours === 'number' &&
-    Number.isFinite(params.defaultHoldHours) &&
-    params.defaultHoldHours > 0
-      ? Math.round(params.defaultHoldHours)
-      : 48;
-  const hasCustomHours =
-    typeof params.customHoldHours === 'number' &&
-    Number.isFinite(params.customHoldHours) &&
-    params.customHoldHours > 0;
-  const effectiveHoldHours = hasCustomHours ? Math.round(params.customHoldHours!) : safeDefault;
-
-  const holdUntilDate = params.holdUntil ? new Date(params.holdUntil) : null;
-  const hasExplicitHoldUntil = Boolean(holdUntilDate && !Number.isNaN(holdUntilDate.getTime()));
-
-  const preApprovedDate = params.preApprovedAt ? new Date(params.preApprovedAt) : null;
-  const hasValidPreApproved = Boolean(preApprovedDate && !Number.isNaN(preApprovedDate.getTime()));
-
-  let expiresAt: Date | null = null;
-  if (hasExplicitHoldUntil) {
-    expiresAt = holdUntilDate!;
-  } else if (hasValidPreApproved) {
-    expiresAt = new Date(preApprovedDate!.getTime() + effectiveHoldHours * 3_600_000);
-  }
-
-  const nowMs = (params.now ?? new Date()).getTime();
-  const isExpired =
-    params.status === 'pre_approved' && expiresAt !== null && nowMs >= expiresAt.getTime();
-  const hoursRemaining = expiresAt ? (expiresAt.getTime() - nowMs) / 3_600_000 : null;
-
-  return {
-    effectiveHoldHours,
-    expiresAtIso: expiresAt ? expiresAt.toISOString() : null,
-    isExpired,
-    isCustomHold: hasCustomHours || hasExplicitHoldUntil,
-    hasExplicitHoldUntil,
-    hoursRemaining,
-  };
-}
-
 export interface OrderArrivalInfo {
   sortKey: string; // "YYYY-MM-DD HH:mm:ss" in local farm timezone
   dateKey: string; // "YYYY-MM-DD" in local farm timezone

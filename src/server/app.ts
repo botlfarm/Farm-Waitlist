@@ -8,6 +8,7 @@ import {
   DEFAULT_TRACKING_GRANULARITY,
   normalizeGranularity,
   renderPreApprovalMessage,
+  resolveOrderHoldStatus,
   selectBestPreApprovalTemplate,
 } from '../shared/generators';
 import { selectPrimaryOdooSide } from '../shared/orderMatching';
@@ -24,7 +25,6 @@ import {
   getMondayOfWeek,
   getTodayDateKey,
   localDateTimeToUtcIso,
-  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   AppSettings,
@@ -293,6 +293,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         (o.status === 'slotted' || o.status === 'pre_approved')
     );
 
+    const workspaceTz = settings.timezone || config.timezone || DEFAULT_TIMEZONE;
     const expiredHoldOrders = activeOrders.filter((o) => {
       if (o.status !== 'pre_approved' || !o.slottedDate || o.slottedDate < today) {
         return false;
@@ -303,6 +304,10 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         customHoldHours: o.customHoldHours,
         holdUntil: o.holdUntil,
         defaultHoldHours: holdCutoffHours,
+        timezone: workspaceTz,
+        pickupDate: o.slottedDate || o.requestedDate,
+        cutoffRules: settings.publicSnippetCutoffRules,
+        showSameDay: settings.publicSnippetShowSameDay,
         now,
       }).isExpired;
     });
@@ -1331,6 +1336,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     const tz = settings.timezone || config.timezone || DEFAULT_TIMEZONE;
     const today = getTodayDateKey(tz, nowDate);
 
+    const effectivePickupDate = existing.slottedDate || existing.requestedDate;
     let nextHoldUntil: string;
     let checkpointLabel: string;
 
@@ -1344,6 +1350,26 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         return;
       }
       nextHoldUntil = localDateTimeToUtcIso(untilDateRaw, '23:59', tz);
+      const previewStatus = resolveOrderHoldStatus({
+        status: 'pre_approved',
+        preApprovedAt: existing.preApprovedAt ?? nowIso,
+        customHoldHours: existing.customHoldHours,
+        holdUntil: nextHoldUntil,
+        defaultHoldHours: settings.holdThresholdHours,
+        timezone: tz,
+        pickupDate: effectivePickupDate,
+        cutoffRules: settings.publicSnippetCutoffRules,
+        showSameDay: settings.publicSnippetShowSameDay,
+        now: nowDate,
+      });
+      if (previewStatus.isExpired) {
+        res.status(400).json({
+          error: previewStatus.deadlineLabel
+            ? `That date's order cutoff (${previewStatus.deadlineLabel}) has already passed — choose a later date or add hours instead`
+            : 'Hold-until deadline has already passed — choose a later date or add hours instead',
+        });
+        return;
+      }
       checkpointLabel = `Extend hold (${existing.customerName} until ${untilDateRaw})`;
     } else {
       const parsedHours = Number(body.addHours);
@@ -1358,6 +1384,10 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         customHoldHours: existing.customHoldHours,
         holdUntil: existing.holdUntil,
         defaultHoldHours: settings.holdThresholdHours,
+        timezone: tz,
+        pickupDate: effectivePickupDate,
+        cutoffRules: settings.publicSnippetCutoffRules,
+        showSameDay: settings.publicSnippetShowSameDay,
         now: nowDate,
       });
       const baseMs = Math.max(
@@ -1378,9 +1408,25 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
        WHERE id = ?`
     ).run(nextHoldUntil, nowIso, nowIso, id);
 
+    const updatedOrder = getOrderById(db, id)!;
+    const updatedStatus = resolveOrderHoldStatus({
+      status: updatedOrder.status,
+      preApprovedAt: updatedOrder.preApprovedAt,
+      customHoldHours: updatedOrder.customHoldHours,
+      holdUntil: updatedOrder.holdUntil,
+      defaultHoldHours: settings.holdThresholdHours,
+      timezone: tz,
+      pickupDate: updatedOrder.slottedDate || updatedOrder.requestedDate,
+      cutoffRules: settings.publicSnippetCutoffRules,
+      showSameDay: settings.publicSnippetShowSameDay,
+      now: nowDate,
+    });
+
     res.json({
-      order: getOrderById(db, id)!,
+      order: updatedOrder,
       holdUntil: nextHoldUntil,
+      effectiveExpiresAt: updatedStatus.expiresAtIso ?? nextHoldUntil,
+      effectiveDeadlineLabel: updatedStatus.deadlineLabel,
     });
   });
 

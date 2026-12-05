@@ -357,9 +357,11 @@ export default function App() {
       await refreshWorkspace();
       const tz = workspace?.settings.timezone || DEFAULT_TIMEZONE;
       showToast(
-        payload.untilDate
-          ? `Hold extended through ${formatDateNoYear(payload.untilDate)} (Undo available)`
-          : `Hold extended until ${formatLocalDateTimeNoYear(new Date(res.holdUntil), tz)} (Undo available)`
+        res.effectiveDeadlineLabel
+          ? `Hold extended until ${res.effectiveDeadlineLabel} (Undo available)`
+          : payload.untilDate
+            ? `Hold extended through ${formatDateNoYear(payload.untilDate)} (Undo available)`
+            : `Hold extended until ${formatLocalDateTimeNoYear(new Date(res.holdUntil), tz)} (Undo available)`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to extend hold', 'error');
@@ -742,6 +744,8 @@ export default function App() {
             timezone={workspace.settings.timezone}
             weeks={workspace.weeks}
             holdThresholdHours={workspace.settings.holdThresholdHours}
+            publicSnippetCutoffRules={workspace.settings.publicSnippetCutoffRules}
+            publicSnippetShowSameDay={workspace.settings.publicSnippetShowSameDay}
             odooConfigured={workspace.odooStatus.configured}
             readOnly={isBackupPreviewActive}
             onClose={() => setSelectedOrderId(null)}

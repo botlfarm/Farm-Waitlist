@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomerAutocompleteInput } from './CustomerAutocompleteInput';
-import { formatQty } from '../shared/generators';
+import { formatQty, resolveOrderHoldStatus } from '../shared/generators';
 import {
   buildOrderOdooChain,
   findReplacementCandidates,
@@ -42,11 +42,9 @@ import {
   formatAgingBadge,
   formatDateKeyInTimezone,
   formatDateNoYear,
-  formatLocalDateTimeNoYear,
   formatShortCalendarDate,
   getAgingHoldHours,
   getIsoWeekday,
-  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   CalendarDayProjection,
@@ -54,6 +52,7 @@ import type {
   OrderRecord,
   OrderStatus,
   PickupChannel,
+  SnippetCutoffRule,
   TrackedItem,
 } from '../shared/types';
 
@@ -84,6 +83,8 @@ interface OrderDetailDrawerProps {
   timezone?: string;
   weeks: number;
   holdThresholdHours: number;
+  publicSnippetCutoffRules?: SnippetCutoffRule[];
+  publicSnippetShowSameDay?: boolean;
   odooConfigured?: boolean;
   readOnly?: boolean;
   onClose: () => void;
@@ -319,6 +320,8 @@ export function OrderDetailDrawer({
   timezone = DEFAULT_TIMEZONE,
   weeks,
   holdThresholdHours,
+  publicSnippetCutoffRules,
+  publicSnippetShowSameDay,
   odooConfigured = false,
   readOnly = false,
   onClose,
@@ -507,6 +510,10 @@ export function OrderDetailDrawer({
     customHoldHours: order.customHoldHours,
     holdUntil: order.holdUntil,
     defaultHoldHours: holdThresholdHours,
+    timezone,
+    pickupDate: order.slottedDate || order.requestedDate,
+    cutoffRules: publicSnippetCutoffRules,
+    showSameDay: publicSnippetShowSameDay,
   });
   const isHoldOverThreshold = holdStatus.isExpired;
 
@@ -1040,11 +1047,15 @@ export function OrderDetailDrawer({
                       <span className="font-semibold">{formatAgingBadge(agingHours)}</span>
                     )}
                     <span className="text-[#8B949E]">
-                      {holdStatus.hasExplicitHoldUntil && holdStatus.expiresAtIso
-                        ? `Hold until ${formatLocalDateTimeNoYear(new Date(holdStatus.expiresAtIso), timezone)}`
-                        : order.customHoldHours
-                          ? `Custom hold cutoff: ${holdStatus.effectiveHoldHours}h`
-                          : `Pre-approved hold cutoff: ${holdThresholdHours}h`}
+                      {holdStatus.cappedByOrderCutoff && holdStatus.deadlineLabel
+                        ? `Order cutoff: ${holdStatus.deadlineLabel}`
+                        : holdStatus.hasExplicitHoldUntil && holdStatus.deadlineLabel
+                          ? `Hold until ${holdStatus.deadlineLabel}`
+                          : holdStatus.alignedToCutoffTime && holdStatus.deadlineLabel
+                            ? `Order deadline: ${holdStatus.deadlineLabel}${order.customHoldHours ? ` (${holdStatus.effectiveHoldHours}h custom)` : ''}`
+                            : order.customHoldHours
+                              ? `Custom hold cutoff: ${holdStatus.effectiveHoldHours}h`
+                              : `Pre-approved hold cutoff: ${holdThresholdHours}h`}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

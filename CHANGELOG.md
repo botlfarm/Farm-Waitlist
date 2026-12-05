@@ -2,6 +2,12 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-05 09:05
+
+### Fixed
+
+- **Hold Expiration Alerts Match Pre-Approval Email Deadlines**: unified hold expiration checks (`Needs Attention` banner, calendar chips, and `Order Detail Drawer`) with the exact combined deadline rendered in pre-approval email templates (`{{place_order_by}}` / `{{hold_cutoff_by}}`). Alerts now fire only when the customer's actual email deadline (aligned to your Public Order Cutoff time or capped at the pickup's order cutoff) has passed — never prematurely at the raw hold-hour mark — while explicit **Extend Hold** and **Hold Until Date** overrides remain honored past cutoffs.
+
 ## 2026-12-05 08:50
 
 ### Added

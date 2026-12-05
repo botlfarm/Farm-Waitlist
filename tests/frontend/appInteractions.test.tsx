@@ -3925,6 +3925,17 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     };
 
     const ws = makeBaseWorkspace();
+    ws.settings.publicSnippetCutoffRules = [
+      {
+        id: 'daily-4pm',
+        enabled: true,
+        mode: 'days_before',
+        daysBefore: 1,
+        cutoffWeekday: 5,
+        cutoffTime: '16:00',
+        pickupWeekdays: [],
+      },
+    ];
     ws.orders = [...ws.orders, expiredOrder1, expiredOrder2];
     ws.expiredHoldOrders = [expiredOrder1, expiredOrder2];
 
@@ -3950,9 +3961,14 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
           ws.orders = ws.orders.map((o) => (o.id === id ? { ...o, holdUntil: nextIso } : o));
           ws.expiredHoldOrders = (ws.expiredHoldOrders ?? []).filter((o) => o.id !== id);
           const updated = ws.orders.find((o) => o.id === id)!;
-          return new Response(JSON.stringify({ order: updated, holdUntil: nextIso }), {
-            status: 200,
-          });
+          return new Response(
+            JSON.stringify({
+              order: updated,
+              holdUntil: nextIso,
+              effectiveDeadlineLabel: body.untilDate ? 'Mon, Nov 30 at 4:00 PM' : 'Thu, Nov 26 at 1:00 PM',
+            }),
+            { status: 200 }
+          );
         }
         if (/^\.\/api\/orders\/\d+$/.test(input) && method === 'PUT') {
           const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -3992,9 +4008,11 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
 
     render(<App />);
 
-    // Both expired holds appear in Needs Attention banner
+    // Both expired holds appear in Needs Attention banner with the cutoff-aligned email deadline label
     expect(await screen.findByTestId('overdue-banner')).toBeInTheDocument();
-    expect(screen.getByTestId('overdue-order-401')).toBeInTheDocument();
+    expect(screen.getByTestId('overdue-order-401')).toHaveTextContent(
+      'Order deadline (Sun, Nov 22 at 4:00 PM) passed'
+    );
     expect(screen.getByTestId('overdue-order-402')).toBeInTheDocument();
 
     // 1. Extend Hold Hannah (401) by +48h directly from Needs Attention banner

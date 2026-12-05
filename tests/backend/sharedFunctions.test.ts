@@ -13,6 +13,7 @@ import {
   renderPreApprovalMessage,
   resolveEffectiveOrderDeadline,
   resolveHoldCutoffValues,
+  resolveOrderHoldStatus,
   resolvePublicOrderCutoffValues,
   roundPublicAvailabilityQty,
   serializeAvailabilityForHash,
@@ -59,7 +60,6 @@ import {
   listDateRange,
   localDateTimeToUtcIso,
   parseOdooUtcToDate,
-  resolveOrderHoldStatus,
 } from '../../src/shared/timezone';
 import type {
   DailySupplyEntry,
@@ -721,8 +721,8 @@ describe('Shared Generators Helper Unit Tests', () => {
     expect(dateHoldDeadline.placeOrderBy).toBe('Mon, Dec 7 at 4:00 PM');
     expect(dateHoldDeadline.source).toBe('hold');
 
-    // Date-based holdUntil beyond pickup cutoff is still capped by pickup's order cutoff
-    const dateHoldCapped = resolveEffectiveOrderDeadline({
+    // Explicit date-based holdUntil overrides an earlier pickup cutoff so manual extensions take effect
+    const dateHoldOverride = resolveEffectiveOrderDeadline({
       holdThresholdHours: 48,
       baseIso: '2026-12-03T18:00:00.000Z',
       holdUntil: holdUntilDec7,
@@ -730,8 +730,10 @@ describe('Shared Generators Helper Unit Tests', () => {
       pickupDate: '2026-12-06',
       cutoffRules: fourPmDailyRule,
     });
-    expect(dateHoldCapped.placeOrderBy).toBe('Sat, Dec 5 at 4:00 PM');
-    expect(dateHoldCapped.source).toBe('order_cutoff');
+    expect(dateHoldOverride.placeOrderBy).toBe('Mon, Dec 7 at 4:00 PM');
+    expect(dateHoldOverride.source).toBe('hold');
+    expect(dateHoldOverride.cappedByOrderCutoff).toBe(false);
+    expect(dateHoldOverride.expiresAtIso).toBe('2026-12-07T21:00:00.000Z');
 
     // renderPreApprovalMessage honors per-order customHoldHours (72h) and explicit holdUntil
     const customHoldOrder = makeOrder({
@@ -1096,5 +1098,78 @@ describe('Shared Timezone & Date Utility Unit Tests', () => {
       now,
     });
     expect(confirmedStatus.isExpired).toBe(false);
+
+    // Cutoff-aligned alerts match the pre-approval email deadline:
+    // 48h hold + 4:00 PM daily cutoff, approved Thu Dec 3 at 1:00 PM EST -> email says Sat, Dec 5 at 4:00 PM
+    const fourPmRule = [
+      {
+        id: 'daily-4pm',
+        enabled: true,
+        mode: 'days_before' as const,
+        daysBefore: 1,
+        cutoffWeekday: 5,
+        cutoffTime: '16:00',
+        pickupWeekdays: [],
+      },
+    ];
+    const approvedDec3At1Pm = '2026-12-03T18:00:00.000Z';
+
+    // At Sat Dec 5 2:00 PM EST (49h elapsed — past raw 48h, BEFORE 4:00 PM email deadline): NOT expired!
+    const beforeAlignedDeadline = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt: approvedDec3At1Pm,
+      defaultHoldHours: 48,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-10',
+      cutoffRules: fourPmRule,
+      now: new Date('2026-12-05T19:00:00.000Z'), // Sat Dec 5, 2:00 PM EST
+    });
+    expect(beforeAlignedDeadline.isExpired).toBe(false);
+    expect(beforeAlignedDeadline.deadlineLabel).toBe('Sat, Dec 5 at 4:00 PM');
+    expect(beforeAlignedDeadline.expiresAtIso).toBe('2026-12-05T21:00:00.000Z');
+    expect(beforeAlignedDeadline.alignedToCutoffTime).toBe(true);
+    expect(beforeAlignedDeadline.cappedByOrderCutoff).toBe(false);
+
+    // At Sat Dec 5 4:00 PM EST: EXPIRED right at the email deadline!
+    const atAlignedDeadline = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt: approvedDec3At1Pm,
+      defaultHoldHours: 48,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-10',
+      cutoffRules: fourPmRule,
+      now: new Date('2026-12-05T21:00:00.000Z'), // Sat Dec 5, 4:00 PM EST
+    });
+    expect(atAlignedDeadline.isExpired).toBe(true);
+
+    // When pickup is Sat Dec 5 (order cutoff Fri Dec 4 at 4:00 PM), alert fires at Fri Dec 4 4:00 PM (even though only 27h elapsed)
+    const cappedByPickupCutoff = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt: approvedDec3At1Pm,
+      defaultHoldHours: 48,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-05',
+      cutoffRules: fourPmRule,
+      now: new Date('2026-12-04T21:00:00.000Z'), // Fri Dec 4, 4:00 PM EST
+    });
+    expect(cappedByPickupCutoff.isExpired).toBe(true);
+    expect(cappedByPickupCutoff.cappedByOrderCutoff).toBe(true);
+    expect(cappedByPickupCutoff.deadlineSource).toBe('order_cutoff');
+    expect(cappedByPickupCutoff.deadlineLabel).toBe('Fri, Dec 4 at 4:00 PM');
+
+    // Explicit holdUntil extension overrides a passed pickup order cutoff so the alert clears
+    const extendedPastPickupCutoff = resolveOrderHoldStatus({
+      status: 'pre_approved',
+      preApprovedAt: approvedDec3At1Pm,
+      holdUntil: '2026-12-05T22:00:00.000Z', // Extended +24h to Sat Dec 5 5:00 PM EST
+      defaultHoldHours: 48,
+      timezone: 'America/New_York',
+      pickupDate: '2026-12-05',
+      cutoffRules: fourPmRule,
+      now: new Date('2026-12-04T22:00:00.000Z'), // Fri Dec 4, 5:00 PM EST
+    });
+    expect(extendedPastPickupCutoff.isExpired).toBe(false);
+    expect(extendedPastPickupCutoff.cappedByOrderCutoff).toBe(false);
+    expect(extendedPastPickupCutoff.deadlineLabel).toBe('Sat, Dec 5 at 5:00 PM');
   });
 });

@@ -368,7 +368,12 @@ export const api = {
     id: number,
     payload: { addHours?: number; untilDate?: string }
   ) =>
-    requestJson<{ order: OrderRecord; holdUntil: string }>(`./api/orders/${id}/extend-hold`, {
+    requestJson<{
+      order: OrderRecord;
+      holdUntil: string;
+      effectiveExpiresAt?: string;
+      effectiveDeadlineLabel?: string | null;
+    }>(`./api/orders/${id}/extend-hold`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

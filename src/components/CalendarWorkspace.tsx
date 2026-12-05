@@ -30,7 +30,7 @@ import {
   useState,
   type DragEvent,
 } from 'react';
-import { formatQty } from '../shared/generators';
+import { formatQty, resolveOrderHoldStatus } from '../shared/generators';
 import { findReplacementCandidates, resolveMergeDateOptions } from '../shared/orderMatching';
 import {
   channelHasScheduleRestriction,
@@ -51,7 +51,6 @@ import {
   getAgingHoldHours,
   getIsoWeekday,
   getOrderArrivalInfo,
-  resolveOrderHoldStatus,
 } from '../shared/timezone';
 import type {
   AvailabilityTier,
@@ -1124,6 +1123,10 @@ export function CalendarWorkspace({
             customHoldHours: order.customHoldHours,
             holdUntil: order.holdUntil,
             defaultHoldHours: holdThreshold,
+            timezone: workspace.settings.timezone,
+            pickupDate: order.slottedDate || order.requestedDate,
+            cutoffRules: workspace.settings.publicSnippetCutoffRules,
+            showSameDay: workspace.settings.publicSnippetShowSameDay,
           });
           attentionOrders.push({
             order,
@@ -1208,13 +1211,21 @@ export function CalendarWorkspace({
                     customHoldHours: order.customHoldHours,
                     holdUntil: order.holdUntil,
                     defaultHoldHours: holdThreshold,
+                    timezone: workspace.settings.timezone,
+                    pickupDate: order.slottedDate || order.requestedDate,
+                    cutoffRules: workspace.settings.publicSnippetCutoffRules,
+                    showSameDay: workspace.settings.publicSnippetShowSameDay,
                   });
                   const holdExpiredLabel =
-                    holdStatus.hasExplicitHoldUntil && holdStatus.expiresAtIso
-                      ? `Extended hold (${formatLocalDateNoYear(new Date(holdStatus.expiresAtIso), workspace.settings.timezone)}) passed`
-                      : order.customHoldHours
-                        ? `Hold cutoff (${holdStatus.effectiveHoldHours}h custom) passed`
-                        : `Hold cutoff (${holdThreshold}h) passed`;
+                    holdStatus.cappedByOrderCutoff && holdStatus.deadlineLabel
+                      ? `Order cutoff (${holdStatus.deadlineLabel}) passed`
+                      : holdStatus.hasExplicitHoldUntil && holdStatus.deadlineLabel
+                        ? `Extended hold (${holdStatus.deadlineLabel}) passed`
+                        : holdStatus.alignedToCutoffTime && holdStatus.deadlineLabel
+                          ? `Order deadline (${holdStatus.deadlineLabel}) passed`
+                          : order.customHoldHours
+                            ? `Hold cutoff (${holdStatus.effectiveHoldHours}h custom) passed`
+                            : `Hold cutoff (${holdThreshold}h) passed`;
                   const isExtendOpen = extendingHoldOrderId === order.id;
                   const parsedCustomExtendHours = Number(extendCustomHours);
                   const canApplyCustomHours =
@@ -2175,6 +2186,10 @@ export function CalendarWorkspace({
                                 customHoldHours: order.customHoldHours,
                                 holdUntil: order.holdUntil,
                                 defaultHoldHours: workspace.settings.holdThresholdHours,
+                                timezone: workspace.settings.timezone,
+                                pickupDate: order.slottedDate || order.requestedDate,
+                                cutoffRules: workspace.settings.publicSnippetCutoffRules,
+                                showSameDay: workspace.settings.publicSnippetShowSameDay,
                               });
                               const overThreshold = chipHoldStatus.isExpired;
                               const isMovingAway =

@@ -3113,9 +3113,11 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       });
       const eggs = (await itemRes.json()) as { id: number };
 
-      // Seed two pre-approved orders created 50 hours ago (Dec 3 16:00Z):
-      // Order A uses default 48h -> expired at 50h
-      // Order B has customHoldHours: 72 -> still active at 50h!
+      // Seed four pre-approved orders evaluated at Sat Dec 5 1:00 PM EST (18:00Z) with 48h hold + 4:00 PM daily cutoff:
+      // - Order A: approved Wed Dec 2 11:00 AM EST -> aligned deadline Fri Dec 4 4:00 PM -> EXPIRED
+      // - Order B: approved Wed Dec 2 11:00 AM EST with customHoldHours: 72 -> aligned deadline Sat Dec 5 4:00 PM -> ACTIVE
+      // - Order D: approved Thu Dec 3 11:00 AM EST (50h ago — past raw 48h, BEFORE aligned Sat Dec 5 4:00 PM email deadline!) -> ACTIVE
+      // - Order E: pickup Sat Dec 5 (order cutoff Fri Dec 4 4:00 PM), approved Thu Dec 3 11:00 AM EST -> EXPIRED at pickup cutoff!
       const createA = await fetch(`http://127.0.0.1:${port}/api/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3143,16 +3145,57 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       const orderB = (await createB.json()) as { id: number; customHoldHours: number | null };
       expect(orderB.customHoldHours).toBe(72);
 
-      // Put both into pre_approved 50h ago
-      const fiftyHoursAgo = '2026-12-03T16:00:00.000Z';
+      const createD = await fetch(`http://127.0.0.1:${port}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Aligned Alice',
+          timingType: 'specific_date',
+          requestedDate: '2026-12-12',
+          items: [{ trackedItemId: eggs.id, quantity: 2 }],
+        }),
+      });
+      const orderD = (await createD.json()) as { id: number };
+
+      const createE = await fetch(`http://127.0.0.1:${port}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Cutoff Cara',
+          timingType: 'specific_date',
+          requestedDate: '2026-12-05',
+          items: [{ trackedItemId: eggs.id, quantity: 2 }],
+        }),
+      });
+      const orderE = (await createE.json()) as { id: number };
+
+      const wedDec2At11AmEst = '2026-12-02T16:00:00.000Z';
+      const thuDec3At11AmEst = '2026-12-03T16:00:00.000Z';
       mgr.db
         .prepare(`UPDATE orders SET status = 'pre_approved', pre_approved_at = ? WHERE id IN (?, ?)`)
-        .run(fiftyHoursAgo, orderA.id, orderB.id);
+        .run(wedDec2At11AmEst, orderA.id, orderB.id);
+      mgr.db
+        .prepare(`UPDATE orders SET status = 'pre_approved', pre_approved_at = ? WHERE id IN (?, ?)`)
+        .run(thuDec3At11AmEst, orderD.id, orderE.id);
 
       const ws1 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
         expiredHoldOrders: Array<{ id: number }>;
       };
-      expect(ws1.expiredHoldOrders.map((o) => o.id)).toEqual([orderA.id]);
+      // Order D (50h elapsed, but email deadline is Sat Dec 5 4:00 PM) is NOT flagged; Order A & Order E ARE flagged!
+      expect(ws1.expiredHoldOrders.map((o) => o.id).sort((a, b) => a - b)).toEqual(
+        [orderA.id, orderE.id].sort((a, b) => a - b)
+      );
+
+      // Extending Order E (+24h past its passed pickup order cutoff) clears it from expiredHoldOrders
+      const extCutoffRes = await fetch(
+        `http://127.0.0.1:${port}/api/orders/${orderE.id}/extend-hold`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ addHours: 24 }),
+        }
+      );
+      expect(extCutoffRes.status).toBe(200);
 
       // 1. Extend Order A by +24h -> moves deadline to Dec 6 18:00Z and clears it from expiredHoldOrders
       const extHoursRes = await fetch(`http://127.0.0.1:${port}/api/orders/${orderA.id}/extend-hold`, {
@@ -3164,16 +3207,18 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       const extHoursBody = (await extHoursRes.json()) as {
         order: { holdUntil: string | null };
         holdUntil: string;
+        effectiveDeadlineLabel: string | null;
       };
       expect(extHoursBody.holdUntil).toBe('2026-12-06T18:00:00.000Z');
       expect(extHoursBody.order.holdUntil).toBe('2026-12-06T18:00:00.000Z');
+      expect(extHoursBody.effectiveDeadlineLabel).toBe('Sun, Dec 6 at 1:00 PM');
 
       const ws2 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
         expiredHoldOrders: Array<{ id: number }>;
       };
       expect(ws2.expiredHoldOrders).toHaveLength(0);
 
-      // Undo reverts the extension so Order A returns to expiredHoldOrders
+      // Undo reverts Order A's extension so Order A returns to expiredHoldOrders
       const undoRes = await fetch(`http://127.0.0.1:${port}/api/checkpoints/undo`, {
         method: 'POST',
       });
@@ -3197,8 +3242,14 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
         body: JSON.stringify({ untilDate: '2026-12-10' }),
       });
       expect(extDateRes.status).toBe(200);
-      const extDateBody = (await extDateRes.json()) as { holdUntil: string };
+      const extDateBody = (await extDateRes.json()) as {
+        holdUntil: string;
+        effectiveExpiresAt: string;
+        effectiveDeadlineLabel: string | null;
+      };
       expect(extDateBody.holdUntil).toBe('2026-12-11T04:59:59.000Z'); // Dec 10 23:59:59 EST
+      expect(extDateBody.effectiveExpiresAt).toBe('2026-12-10T21:00:00.000Z'); // Aligned to 4:00 PM EST cutoff
+      expect(extDateBody.effectiveDeadlineLabel).toBe('Thu, Dec 10 at 4:00 PM');
 
       const ws3 = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
         expiredHoldOrders: Array<{ id: number }>;

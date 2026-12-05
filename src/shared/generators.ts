@@ -16,6 +16,7 @@ import {
   getIsoWeekday,
   getMondayOfWeek,
   listDateRange,
+  localDateTimeToUtcIso,
 } from './timezone';
 import { isChannelActiveOnDate } from './supplyEngine';
 import type {
@@ -363,6 +364,7 @@ export interface EffectiveOrderDeadline {
   placeOrderByTime: string;
   dateYmd: string;
   timeHHMM: string;
+  expiresAtIso: string;
   alignedHoldDateYmd: string;
   alignedHoldTimeHHMM: string;
   source: 'hold' | 'order_cutoff';
@@ -378,7 +380,9 @@ export interface EffectiveOrderDeadline {
  *    aligns the hold deadline to that cutoff time (same day if raw hold time <= cutoff time,
  *    otherwise the next day's cutoff time so the full hold window is honored).
  * 3. Returns whichever comes earlier: the aligned hold deadline or the pickup date's
- *    active Public Order Cutoff deadline.
+ *    active Public Order Cutoff deadline — EXCEPT when an operator explicitly sets `holdUntil`
+ *    (manual override / hold extension), which honors the operator's chosen date (aligned to the
+ *    cutoff time when date-based) or exact extended timestamp without capping backward.
  */
 export function resolveEffectiveOrderDeadline(params: {
   holdThresholdHours?: number;
@@ -419,39 +423,55 @@ export function resolveEffectiveOrderDeadline(params: {
   let alignedHoldDateYmd = rawHoldDateYmd;
   let alignedHoldTimeHHMM = rawHoldTimeHHMM;
   let alignedToCutoffTime = false;
+  let cappedByOrderCutoff = false;
+  let finalDateYmd = rawHoldDateYmd;
+  let finalTimeHHMM = rawHoldTimeHHMM;
+  let expiresAtIso = rawHoldInstant.toISOString();
 
-  if (orderCutoff.hasExplicitCutoffTime && orderCutoff.cutoffTimeHHMM) {
-    alignedToCutoffTime = true;
-    alignedHoldTimeHHMM = orderCutoff.cutoffTimeHHMM;
-    if (isExplicitHoldUntil && rawHoldTimeHHMM === '23:59') {
-      // Explicit date-based hold ("hold until YYYY-MM-DD") aligns to that same day's cutoff time
+  if (isExplicitHoldUntil) {
+    // Explicit operator override / hold extension:
+    // - Date-based hold ("YYYY-MM-DD" stored at 23:59 local) aligns to the daily cutoff time when configured
+    // - Exact timestamp extension (+Nh) honors the exact extended timestamp
+    // - Never capped backward by an earlier pickup cutoff so manual extensions always take effect
+    if (rawHoldTimeHHMM === '23:59' && orderCutoff.hasExplicitCutoffTime && orderCutoff.cutoffTimeHHMM) {
+      alignedToCutoffTime = true;
       alignedHoldDateYmd = rawHoldDateYmd;
-    } else {
+      alignedHoldTimeHHMM = orderCutoff.cutoffTimeHHMM;
+      finalDateYmd = alignedHoldDateYmd;
+      finalTimeHHMM = alignedHoldTimeHHMM;
+      expiresAtIso = localDateTimeToUtcIso(finalDateYmd, finalTimeHHMM, tz);
+    }
+  } else {
+    if (orderCutoff.hasExplicitCutoffTime && orderCutoff.cutoffTimeHHMM) {
+      alignedToCutoffTime = true;
+      alignedHoldTimeHHMM = orderCutoff.cutoffTimeHHMM;
       alignedHoldDateYmd =
         rawHoldTimeHHMM <= orderCutoff.cutoffTimeHHMM
           ? rawHoldDateYmd
           : addDays(rawHoldDateYmd, 1);
     }
+
+    const alignedHoldSortKey = `${alignedHoldDateYmd}T${alignedHoldTimeHHMM}`;
+    const orderCutoffSortKey =
+      orderCutoff.hasRule && orderCutoff.cutoffDateYmd && orderCutoff.cutoffTimeHHMM
+        ? `${orderCutoff.cutoffDateYmd}T${orderCutoff.cutoffTimeHHMM}`
+        : null;
+
+    cappedByOrderCutoff = Boolean(orderCutoffSortKey && orderCutoffSortKey < alignedHoldSortKey);
+
+    finalDateYmd =
+      cappedByOrderCutoff && orderCutoff.cutoffDateYmd
+        ? orderCutoff.cutoffDateYmd
+        : alignedHoldDateYmd;
+    finalTimeHHMM =
+      cappedByOrderCutoff && orderCutoff.cutoffTimeHHMM
+        ? orderCutoff.cutoffTimeHHMM
+        : alignedHoldTimeHHMM;
+
+    if (cappedByOrderCutoff || alignedToCutoffTime) {
+      expiresAtIso = localDateTimeToUtcIso(finalDateYmd, finalTimeHHMM, tz);
+    }
   }
-
-  const alignedHoldSortKey = `${alignedHoldDateYmd}T${alignedHoldTimeHHMM}`;
-  const orderCutoffSortKey =
-    orderCutoff.hasRule && orderCutoff.cutoffDateYmd && orderCutoff.cutoffTimeHHMM
-      ? `${orderCutoff.cutoffDateYmd}T${orderCutoff.cutoffTimeHHMM}`
-      : null;
-
-  const cappedByOrderCutoff = Boolean(
-    orderCutoffSortKey && orderCutoffSortKey < alignedHoldSortKey
-  );
-
-  const finalDateYmd =
-    cappedByOrderCutoff && orderCutoff.cutoffDateYmd
-      ? orderCutoff.cutoffDateYmd
-      : alignedHoldDateYmd;
-  const finalTimeHHMM =
-    cappedByOrderCutoff && orderCutoff.cutoffTimeHHMM
-      ? orderCutoff.cutoffTimeHHMM
-      : alignedHoldTimeHHMM;
 
   const dateLabel = formatDateNoYear(finalDateYmd);
   const timeLabel = format24HourTimeTo12Hour(finalTimeHHMM);
@@ -462,11 +482,109 @@ export function resolveEffectiveOrderDeadline(params: {
     placeOrderByTime: timeLabel,
     dateYmd: finalDateYmd,
     timeHHMM: finalTimeHHMM,
+    expiresAtIso,
     alignedHoldDateYmd,
     alignedHoldTimeHHMM,
     source: cappedByOrderCutoff ? 'order_cutoff' : 'hold',
     alignedToCutoffTime,
     cappedByOrderCutoff,
+  };
+}
+
+export interface OrderHoldStatus {
+  effectiveHoldHours: number;
+  expiresAtIso: string | null;
+  isExpired: boolean;
+  isCustomHold: boolean;
+  hasExplicitHoldUntil: boolean;
+  hoursRemaining: number | null;
+  deadlineLabel: string | null;
+  deadlineDateLabel: string | null;
+  deadlineSource: 'hold' | 'order_cutoff';
+  alignedToCutoffTime: boolean;
+  cappedByOrderCutoff: boolean;
+}
+
+/**
+ * Single source of truth for evaluating a pre-approved order's hold deadline and expiration,
+ * matching the exact effective deadline rendered into pre-approval email templates
+ * (combining default/custom hold hours, explicit holdUntil extensions, and Public Order Cutoff rules).
+ */
+export function resolveOrderHoldStatus(params: {
+  status: string;
+  preApprovedAt: string | null;
+  customHoldHours?: number | null;
+  holdUntil?: string | null;
+  defaultHoldHours?: number;
+  timezone?: string;
+  pickupDate?: string | null;
+  cutoffRules?: SnippetCutoffRule[];
+  showSameDay?: boolean;
+  now?: Date;
+}): OrderHoldStatus {
+  const safeDefault =
+    typeof params.defaultHoldHours === 'number' &&
+    Number.isFinite(params.defaultHoldHours) &&
+    params.defaultHoldHours > 0
+      ? Math.round(params.defaultHoldHours)
+      : 48;
+  const hasCustomHours =
+    typeof params.customHoldHours === 'number' &&
+    Number.isFinite(params.customHoldHours) &&
+    params.customHoldHours > 0;
+  const effectiveHoldHours = hasCustomHours ? Math.round(params.customHoldHours!) : safeDefault;
+
+  const holdUntilDate = params.holdUntil ? new Date(params.holdUntil) : null;
+  const hasExplicitHoldUntil = Boolean(holdUntilDate && !Number.isNaN(holdUntilDate.getTime()));
+
+  const preApprovedDate = params.preApprovedAt ? new Date(params.preApprovedAt) : null;
+  const hasValidPreApproved = Boolean(preApprovedDate && !Number.isNaN(preApprovedDate.getTime()));
+
+  if (!hasExplicitHoldUntil && !hasValidPreApproved) {
+    return {
+      effectiveHoldHours,
+      expiresAtIso: null,
+      isExpired: false,
+      isCustomHold: hasCustomHours,
+      hasExplicitHoldUntil: false,
+      hoursRemaining: null,
+      deadlineLabel: null,
+      deadlineDateLabel: null,
+      deadlineSource: 'hold',
+      alignedToCutoffTime: false,
+      cappedByOrderCutoff: false,
+    };
+  }
+
+  const nowDate = params.now ?? new Date();
+  const effectiveDeadline = resolveEffectiveOrderDeadline({
+    holdThresholdHours: effectiveHoldHours,
+    baseIso: params.preApprovedAt,
+    holdUntil: params.holdUntil,
+    timezone: params.timezone,
+    now: nowDate,
+    pickupDate: params.pickupDate,
+    cutoffRules: params.cutoffRules,
+    showSameDay: params.showSameDay,
+  });
+
+  const expiresAtMs = new Date(effectiveDeadline.expiresAtIso).getTime();
+  const nowMs = nowDate.getTime();
+  const isExpired = params.status === 'pre_approved' && nowMs >= expiresAtMs;
+  const hoursRemaining = (expiresAtMs - nowMs) / 3_600_000;
+
+  return {
+    effectiveHoldHours,
+    expiresAtIso: effectiveDeadline.expiresAtIso,
+    isExpired,
+    isCustomHold: hasCustomHours || hasExplicitHoldUntil,
+    hasExplicitHoldUntil,
+    hoursRemaining,
+    deadlineLabel: effectiveDeadline.placeOrderBy,
+    deadlineDateLabel: effectiveDeadline.placeOrderByDate,
+    deadlineSource: effectiveDeadline.source,
+    alignedToCutoffTime: effectiveDeadline.alignedToCutoffTime,
+    cappedByOrderCutoff: effectiveDeadline.cappedByOrderCutoff,
   };
 }
 
