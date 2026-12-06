@@ -2,6 +2,12 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-06 06:15
+
+### Added
+
+- **Cancel Hold & Customer Cancellation Tracking**: added a dedicated **Cancel Hold** action (distinct from **Dismiss / Ignore**) in the **Needs Attention** banner and **Order Detail Drawer** so you can deliberately cancel holds when customers miss ordering deadlines, change their mind, or no-show—with quick reason presets (**Missed deadline**, **Changed mind**, **No-show**), an optional custom note, an optional one-step **Also flag customer** toggle, immediate daily inventory release, automatic Odoo re-import suppression, 1-click **Undo**, and **Restore to Waitlist**. Customer cancellation tallies now appear in **Customer History & Notes** (with cancellation reasons), **Waitlist Queue** cards, **Quick Add** warnings, customer autocomplete suggestions, and a dedicated **Cancelled** tab and status filter on the **Orders** page.
+
 ## 2026-12-06 05:35
 
 ### Added

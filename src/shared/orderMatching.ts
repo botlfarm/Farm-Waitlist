@@ -19,6 +19,9 @@ export function scoreDuplicateOrder(target: OrderRecord, candidate: OrderRecord)
   if (isStandingRecurringOrder(target) || isStandingRecurringOrder(candidate)) {
     return 0;
   }
+  if (target.status === 'cancelled' || candidate.status === 'cancelled') {
+    return 0;
+  }
   let score = 0;
 
   if (
@@ -90,7 +93,7 @@ export function findReplacementCandidates(
 
   for (const candidate of allActiveOrders) {
     if (candidate.id === missingOrder.id) continue;
-    if (candidate.status === 'ignored') continue;
+    if (candidate.status === 'ignored' || candidate.status === 'cancelled') continue;
     if (candidate.odooMissingFlagged) continue;
     if (
       dismissed.has(candidate.id) ||
@@ -329,6 +332,7 @@ export function previewMergeOutcome(
   explicitKeepDate?: string | null
 ): MergeOutcomePreview {
   const statusRank: Record<OrderRecord['status'], number> = {
+    cancelled: -1,
     ignored: -1,
     waitlist: 0,
     slotted: 1,

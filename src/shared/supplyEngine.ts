@@ -92,7 +92,7 @@ export function projectDailySupply(input: ProjectSupplyInput): CalendarDayProjec
   const slottedQtyMap = new Map<number, Map<string, number>>();
   for (const order of orders) {
     if (!order.slottedDate) continue;
-    if (order.status === 'waitlist' || order.status === 'ignored') continue;
+    if (order.status === 'waitlist' || order.status === 'ignored' || order.status === 'cancelled') continue;
 
     for (const line of order.items) {
       let byDate = slottedQtyMap.get(line.trackedItemId);
@@ -398,7 +398,10 @@ export function previewOrderMoveProjections(
   if (days.length === 0 || order.items.length === 0) return days;
 
   const isCurrentlySlotted =
-    Boolean(order.slottedDate) && order.status !== 'waitlist' && order.status !== 'ignored';
+    Boolean(order.slottedDate) &&
+    order.status !== 'waitlist' &&
+    order.status !== 'ignored' &&
+    order.status !== 'cancelled';
   const sourceDate = isCurrentlySlotted ? order.slottedDate : null;
   if (sourceDate === targetDate) return days;
 
@@ -713,7 +716,10 @@ export function evaluateCandidateSlotDates(params: {
 
   // If the order is already counted in `days`, compute the index where its current quantities are deducted
   const isCurrentlyCounted =
-    Boolean(order.slottedDate) && order.status !== 'waitlist' && order.status !== 'ignored';
+    Boolean(order.slottedDate) &&
+    order.status !== 'waitlist' &&
+    order.status !== 'ignored' &&
+    order.status !== 'cancelled';
   const oldSlottedIdx = isCurrentlyCounted
     ? days.findIndex((d) => d.date === order.slottedDate)
     : -1;

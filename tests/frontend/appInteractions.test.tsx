@@ -4591,7 +4591,210 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
     expect(screen.getByTestId('ignored-order-905')).toBeInTheDocument();
     expect(screen.getByTestId('waitlist-search-count')).toHaveTextContent('Showing 1 of 2');
   });
+
+  it('cancels holds from Needs Attention banner and Order Drawer with reasons, tracks cancellations across customer history/queue/quick-add/orders, and restores to waitlist', async () => {
+    const ws = makeBaseWorkspace();
+    ws.today = '2026-11-23';
+    const orderExpired = {
+      ...ws.orders[0],
+      id: 951,
+      customerName: 'Nadia Flake',
+      customerEmail: 'nadia@example.com',
+      odooPartnerId: 951,
+      status: 'pre_approved' as const,
+      slottedDate: '2026-11-23',
+      preApprovedAt: '2026-11-20T12:00:00.000Z',
+      items: [{ id: 1, trackedItemId: 1, quantity: 3 }],
+    };
+    const orderSlotted = {
+      ...ws.orders[0],
+      id: 952,
+      customerName: 'Nadia Flake',
+      customerEmail: 'nadia@example.com',
+      odooPartnerId: 951,
+      status: 'slotted' as const,
+      slottedDate: '2026-11-24',
+      items: [{ id: 2, trackedItemId: 1, quantity: 2 }],
+    };
+    const orderWaitlist = {
+      ...ws.orders[1],
+      id: 953,
+      customerName: 'Nadia Flake',
+      customerEmail: 'nadia@example.com',
+      odooPartnerId: 951,
+      status: 'waitlist' as const,
+      slottedDate: null,
+      items: [{ id: 3, trackedItemId: 1, quantity: 2 }],
+    };
+    ws.orders = [orderExpired, orderSlotted, orderWaitlist];
+    ws.expiredHoldOrders = [orderExpired];
+    ws.overdueOrders = [];
+    ws.cancelledOrders = [];
+    ws.customerProfiles = [];
+
+    const cancelCalls: Array<{ id: number; body: Record<string, unknown> }> = [];
+    const restoreCalls: number[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input.startsWith('./api/customers')) {
+          return new Response(
+            JSON.stringify({
+              customers: [
+                {
+                  key: 'odoo:951',
+                  name: 'Nadia Flake',
+                  email: 'nadia@example.com',
+                  phone: null,
+                  odooPartnerId: 951,
+                  source: 'odoo',
+                  isFlagged: (ws.customerProfiles?.length ?? 0) > 0,
+                  flagReason: ws.customerProfiles?.[0]?.flagReason ?? null,
+                  notes: '',
+                  waitlistCount: 3,
+                  completedCount: 0,
+                  cancelledCount: ws.cancelledOrders?.length ?? 0,
+                },
+              ],
+              odooCustomersCount: 1,
+              odooConfigured: true,
+            }),
+            { status: 200 }
+          );
+        }
+        const cancelMatch = input.match(/^\.\/api\/orders\/(\d+)\/cancel-hold$/);
+        if (cancelMatch && method === 'POST') {
+          const orderId = Number(cancelMatch[1]);
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          cancelCalls.push({ id: orderId, body });
+          const target = ws.orders.find((o) => o.id === orderId)!;
+          const cancelledRecord = {
+            ...target,
+            status: 'cancelled' as const,
+            slottedDate: null,
+            preApprovedAt: null,
+            holdUntil: null,
+            isLocked: false,
+            cancelledAt: '2026-11-25T16:00:00.000Z',
+            cancelReason: (body.reason as string | null) ?? null,
+          };
+          ws.orders = ws.orders.filter((o) => o.id !== orderId);
+          ws.expiredHoldOrders = (ws.expiredHoldOrders ?? []).filter((o) => o.id !== orderId);
+          ws.cancelledOrders = [cancelledRecord, ...(ws.cancelledOrders ?? [])];
+          if (body.flagCustomer) {
+            ws.customerProfiles = [
+              {
+                customerKey: 'odoo:951',
+                displayName: 'Nadia Flake',
+                normalizedName: 'nadia flake',
+                normalizedEmail: 'nadia@example.com',
+                odooPartnerId: 951,
+                isFlagged: true,
+                flagReason: (body.reason as string | null) ?? null,
+                notes: '',
+                createdAt: '2026-11-25T16:00:00.000Z',
+                updatedAt: '2026-11-25T16:00:00.000Z',
+              },
+            ];
+          }
+          return new Response(JSON.stringify(cancelledRecord), { status: 200 });
+        }
+        const restoreMatch = input.match(/^\.\/api\/orders\/(\d+)\/restore-cancelled$/);
+        if (restoreMatch && method === 'POST') {
+          const orderId = Number(restoreMatch[1]);
+          restoreCalls.push(orderId);
+          const target = (ws.cancelledOrders ?? []).find((o) => o.id === orderId)!;
+          const restoredRecord = {
+            ...target,
+            status: 'waitlist' as const,
+            cancelledAt: null,
+            cancelReason: null,
+          };
+          ws.cancelledOrders = (ws.cancelledOrders ?? []).filter((o) => o.id !== orderId);
+          ws.orders = [...ws.orders, restoredRecord];
+          return new Response(JSON.stringify(restoredRecord), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Cancel expired hold #951 directly from Needs Attention banner with Missed deadline + Also flag customer
+    await user.click(await screen.findByTestId('overdue-cancel-hold-951'));
+    expect(await screen.findByTestId('overdue-cancel-panel-951')).toBeInTheDocument();
+    await user.click(screen.getByTestId('overdue-cancel-reason-deadline-951'));
+    await user.click(screen.getByTestId('overdue-cancel-flag-checkbox-951'));
+    await user.click(screen.getByTestId('overdue-cancel-confirm-951'));
+
+    await waitFor(() => {
+      expect(cancelCalls).toHaveLength(1);
+      expect(cancelCalls[0]).toEqual({
+        id: 951,
+        body: { reason: 'Missed deadline', flagCustomer: true },
+      });
+    });
+
+    // Waitlist queue card #953 now shows flagged & 1 cancelled cue immediately
+    expect(await screen.findByTestId('queue-customer-flag-summary-953')).toHaveTextContent(
+      '1 cancelled'
+    );
+
+    // 2. Open slotted order #952 in OrderDetailDrawer and Cancel Hold with a custom reason
+    await user.click(await screen.findByTestId('order-chip-952'));
+    expect(await screen.findByTestId('customer-summary-stats')).toHaveTextContent('Cancelled: 1');
+    await user.click(screen.getByTestId('order-cancel-hold-btn'));
+    expect(await screen.findByTestId('order-cancel-hold-panel')).toBeInTheDocument();
+    await user.type(screen.getByTestId('order-cancel-reason-input'), 'Customer changed mind');
+    await user.click(screen.getByTestId('order-cancel-confirm-btn'));
+
+    await waitFor(() => {
+      expect(cancelCalls).toHaveLength(2);
+      expect(cancelCalls[1]).toEqual({
+        id: 952,
+        body: { reason: 'Customer changed mind', flagCustomer: false },
+      });
+      expect(screen.queryByTestId('order-detail-drawer')).not.toBeInTheDocument();
+    });
+
+    // 3. Quick Add immediately warns about Nadia's 2 cancelled holds
+    await user.click(screen.getByTestId('quick-add-order-btn'));
+    await user.type(await screen.findByTestId('quick-add-customer-input'), 'Nadia Flake');
+    const warning = await screen.findByTestId('quick-add-customer-warning');
+    expect(warning).toHaveTextContent('Cancelled: 2');
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // 4. Orders page -> Cancelled scope tab lists both cancelled holds with reasons, and opening #952 shows banner, history & Restore
+    await user.click(screen.getByTestId('nav-orders'));
+    await user.click(await screen.findByTestId('order-list-scope-cancelled'));
+    expect(await screen.findByTestId('order-list-row-951')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-952')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-cancel-reason-951')).toHaveTextContent('Missed deadline');
+    expect(screen.getByTestId('customer-cancel-count-list-951')).toHaveTextContent('2 cancelled');
+
+    await user.click(screen.getByTestId('order-list-row-952'));
+    expect(await screen.findByTestId('order-cancelled-banner')).toHaveTextContent('Hold Cancelled');
+    expect(screen.getByTestId('order-cancelled-reason')).toHaveTextContent('Customer changed mind');
+    expect(screen.getByTestId('customer-summary-stats')).toHaveTextContent('Cancelled: 2');
+
+    // Expand customer order history to verify both cancelled entries show 'Cancelled' + reason
+    await user.click(screen.getByTestId('customer-history-toggle-btn'));
+    expect(screen.getByTestId('customer-history-row-951')).toHaveTextContent('Cancelled');
+    expect(screen.getByTestId('customer-history-row-951')).toHaveTextContent('Missed deadline');
+
+    await user.click(screen.getByTestId('order-restore-cancelled-btn'));
+    await waitFor(() => {
+      expect(restoreCalls).toEqual([952]);
+    });
+  });
 });
+
 
 
 

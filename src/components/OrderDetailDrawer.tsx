@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Ban,
   Calendar,
   CalendarCheck,
   CalendarClock,
@@ -14,6 +15,7 @@ import {
   Mail,
   MessageSquare,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
   Unlock,
@@ -86,6 +88,7 @@ interface OrderDetailDrawerProps {
   order: OrderRecord | null;
   allOrders?: OrderRecord[];
   ignoredOrders?: OrderRecord[];
+  cancelledOrders?: OrderRecord[];
   standingOrders?: StandingOrder[];
   customerProfiles?: CustomerProfile[];
   items: TrackedItem[];
@@ -128,6 +131,11 @@ interface OrderDetailDrawerProps {
   onConfirmOrder?: (orderId: number) => Promise<void>;
   onBumpOrder?: (orderId: number, targetDate?: string) => Promise<void>;
   onReleaseHold: (orderId: number) => Promise<void>;
+  onCancelHold?: (
+    orderId: number,
+    payload?: { reason?: string | null; flagCustomer?: boolean }
+  ) => Promise<void>;
+  onRestoreCancelled?: (orderId: number) => Promise<void>;
   onIgnore: (orderId: number) => Promise<void>;
   onRestoreIgnored: (orderId: number) => Promise<void>;
   onReconcile: (orderId: number, action: 'confirm' | 'keep' | 'ignore') => Promise<void>;
@@ -336,6 +344,7 @@ export function OrderDetailDrawer({
   order,
   allOrders = [],
   ignoredOrders = [],
+  cancelledOrders = [],
   standingOrders = [],
   customerProfiles = [],
   items,
@@ -360,6 +369,8 @@ export function OrderDetailDrawer({
   onConfirmOrder,
   onBumpOrder,
   onReleaseHold,
+  onCancelHold,
+  onRestoreCancelled,
   onIgnore,
   onRestoreIgnored,
   onReconcile,
@@ -385,6 +396,10 @@ export function OrderDetailDrawer({
   const [extendCustomHours, setExtendCustomHours] = useState('24');
   const [extendUntilDate, setExtendUntilDate] = useState('');
   const [extendSubmitting, setExtendSubmitting] = useState(false);
+  const [cancelHoldOpen, setCancelHoldOpen] = useState(false);
+  const [cancelHoldReason, setCancelHoldReason] = useState('');
+  const [cancelHoldFlagCustomer, setCancelHoldFlagCustomer] = useState(false);
+  const [cancelHoldSubmitting, setCancelHoldSubmitting] = useState(false);
   const [orderItems, setOrderItems] = useState<
     Array<{ rowKey: string; trackedItemId: number; qtyText: string }>
   >([]);
@@ -414,9 +429,10 @@ export function OrderDetailDrawer({
     const byId = new Map<number, OrderRecord>();
     for (const o of allOrders) byId.set(o.id, o);
     for (const o of ignoredOrders) byId.set(o.id, o);
+    for (const o of cancelledOrders) byId.set(o.id, o);
     if (order) byId.set(order.id, order);
     return Array.from(byId.values());
-  }, [allOrders, ignoredOrders, order]);
+  }, [allOrders, ignoredOrders, cancelledOrders, order]);
 
   const matchedCustomerProfile = useMemo(() => {
     if (!order) return null;
@@ -497,6 +513,9 @@ export function OrderDetailDrawer({
     setExtendOpen(false);
     setExtendCustomHours('24');
     setExtendUntilDate(addDays(today, 2));
+    setCancelHoldOpen(false);
+    setCancelHoldReason('');
+    setCancelHoldFlagCustomer(false);
     setOrderItems(
       order.items.map((l, idx) => ({
         rowKey: `init-${order.id}-${idx}-${l.trackedItemId}`,
@@ -524,7 +543,11 @@ export function OrderDetailDrawer({
       ...localDismissedIds,
     ]);
     const eligible = allOrders.filter(
-      (o) => o.id !== order.id && o.status !== 'ignored' && !isStandingRecurringOrder(o)
+      (o) =>
+        o.id !== order.id &&
+        o.status !== 'ignored' &&
+        o.status !== 'cancelled' &&
+        !isStandingRecurringOrder(o)
     );
     const likelyScored: Array<{ cand: OrderRecord; score: number }> = [];
     const others: OrderRecord[] = [];
@@ -695,6 +718,22 @@ export function OrderDetailDrawer({
     }
   };
 
+  const handleSubmitCancelHold = async () => {
+    if (!onCancelHold || readOnly || cancelHoldSubmitting) return;
+    setCancelHoldSubmitting(true);
+    try {
+      await onCancelHold(order.id, {
+        reason: cancelHoldReason.trim() || null,
+        flagCustomer: cancelHoldFlagCustomer,
+      });
+      setCancelHoldOpen(false);
+      setCancelHoldReason('');
+      setCancelHoldFlagCustomer(false);
+    } finally {
+      setCancelHoldSubmitting(false);
+    }
+  };
+
   const handleQuickSlot = async (targetDate: string) => {
     if (readOnly || isLocked) return;
     setSlottingTarget(targetDate);
@@ -798,6 +837,46 @@ export function OrderDetailDrawer({
           ref={scrollContainerRef}
           className="flex-1 space-y-5 overflow-y-auto px-4 py-4 sm:space-y-6 sm:px-6 sm:py-5"
         >
+          {/* Cancelled Hold Banner */}
+          {order.status === 'cancelled' && (
+            <div
+              data-testid="order-cancelled-banner"
+              className="flex flex-col gap-2.5 rounded-md border border-[#DC2626]/60 bg-[#DC2626]/12 px-4 py-3 text-xs text-[#FCA5A5]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-[#F87171]">
+                  <Ban className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Hold Cancelled</span>
+                  {order.cancelledAt && !Number.isNaN(new Date(order.cancelledAt).getTime()) && (
+                    <span className="font-mono text-[11px] font-normal text-[#FCA5A5]/90">
+                      · {formatDateNoYear(formatDateKeyInTimezone(new Date(order.cancelledAt), timezone))}
+                    </span>
+                  )}
+                </div>
+                {onRestoreCancelled && !readOnly && (
+                  <button
+                    type="button"
+                    data-testid="order-restore-cancelled-btn"
+                    onClick={() => void onRestoreCancelled(order.id)}
+                    className="inline-flex min-h-[30px] items-center gap-1.5 rounded-md border border-[#38BDF8]/60 bg-[#0F1419] px-3 py-1 text-xs font-semibold text-[#38BDF8] transition-colors hover:bg-[#1E2730]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Restore to Waitlist
+                  </button>
+                )}
+              </div>
+              {order.cancelReason ? (
+                <p data-testid="order-cancelled-reason" className="text-xs text-[#E6EDF3]">
+                  <span className="font-semibold text-[#FCA5A5]">Reason:</span> {order.cancelReason}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#FCA5A5]/80">
+                  Inventory was released and this cancellation is tracked in customer history.
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Cancelled / Removed Odoo Quotation Reconciliation Box */}
           {order.odooMissingFlagged && (() => {
             const replacementCandidates = findReplacementCandidates(order, allOrders);
@@ -926,6 +1005,7 @@ export function OrderDetailDrawer({
           {/* Smart Possible Duplicate Banner -> opens Side-by-Side Merge Comparison Modal */}
           {onOpenMergeReview &&
             order.status !== 'ignored' &&
+            order.status !== 'cancelled' &&
             mergeCandidates.likely.length > 0 && (
               <div
                 data-testid="possible-duplicate-banner"
@@ -1224,6 +1304,21 @@ export function OrderDetailDrawer({
                     >
                       Release Hold / Return to Waitlist
                     </button>
+                    {onCancelHold && !isStandingRecurringOrder(order) && (
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        data-testid="order-hold-cancel-btn"
+                        onClick={() => {
+                          setExtendOpen(false);
+                          setCancelHoldOpen(true);
+                        }}
+                        className="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#DC2626]/70 bg-[#DC2626]/15 px-3 py-1.5 text-xs font-semibold text-[#F87171] hover:bg-[#DC2626]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                        Cancel Hold
+                      </button>
+                    )}
                   </div>
 
                   {extendOpen && onExtendHold && (
@@ -1348,6 +1443,19 @@ export function OrderDetailDrawer({
                           </span>
                         )}
                       </span>
+                      {customerSummary.cancelledCount > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-[#484F58]">
+                            ·
+                          </span>
+                          <span className="text-[#F87171]">
+                            Cancelled:{' '}
+                            <strong className="font-mono font-semibold">
+                              {customerSummary.cancelledCount}
+                            </strong>
+                          </span>
+                        </>
+                      )}
                       {customerSummary.notCompletedCount > 0 && (
                         <>
                           <span aria-hidden="true" className="text-[#484F58]">
@@ -1535,17 +1643,21 @@ export function OrderDetailDrawer({
                     const statusLabel =
                       hist.status === 'confirmed'
                         ? 'Completed'
-                        : hist.status === 'ignored'
-                          ? 'Dismissed'
-                          : hist.status === 'pre_approved'
-                            ? 'Pre-Approved'
-                            : hist.status === 'slotted'
-                              ? 'Slotted'
-                              : 'Waitlist';
+                        : hist.status === 'cancelled'
+                          ? 'Cancelled'
+                          : hist.status === 'ignored'
+                            ? 'Dismissed'
+                            : hist.status === 'pre_approved'
+                              ? 'Pre-Approved'
+                              : hist.status === 'slotted'
+                                ? 'Slotted'
+                                : 'Waitlist';
                     const statusColor =
                       hist.status === 'confirmed'
                         ? 'text-[#4ADE80]'
-                        : hist.status === 'ignored' || hist.odooMissingFlagged
+                        : hist.status === 'cancelled' ||
+                            hist.status === 'ignored' ||
+                            hist.odooMissingFlagged
                           ? 'text-[#F87171]'
                           : hist.status === 'pre_approved'
                             ? 'text-[#FBBF24]'
@@ -1584,6 +1696,11 @@ export function OrderDetailDrawer({
                               </span>
                             )}
                           </div>
+                          {hist.status === 'cancelled' && hist.cancelReason && (
+                            <p className="truncate text-[10px] text-[#FCA5A5]">
+                              Reason: {hist.cancelReason}
+                            </p>
+                          )}
                           {qtySummary && (
                             <p className="truncate text-[10px] text-[#8B949E]">{qtySummary}</p>
                           )}
@@ -1689,7 +1806,7 @@ export function OrderDetailDrawer({
           </fieldset>
 
           {/* 2. Pickup & Schedule (Compact fields + Click-to-Expand Inline Availability Picker) */}
-          {order.status !== 'ignored' && (
+          {order.status !== 'ignored' && order.status !== 'cancelled' && (
             <section
               data-testid="order-scheduler-panel"
               aria-label="Schedule Pickup Slot"
@@ -2157,7 +2274,7 @@ export function OrderDetailDrawer({
                 </button>
               ))}
             </div>
-            {order.status !== 'ignored' && (
+            {order.status !== 'ignored' && order.status !== 'cancelled' && (
               <>
                 <div
                   data-testid="order-hold-override-section"
@@ -2424,6 +2541,90 @@ export function OrderDetailDrawer({
           )}
         </div>
 
+        {/* Inline Cancel Hold Confirmation Panel */}
+        {!readOnly &&
+          cancelHoldOpen &&
+          onCancelHold &&
+          order.status !== 'ignored' &&
+          order.status !== 'cancelled' &&
+          !isStandingRecurringOrder(order) && (
+            <div
+              data-testid="order-cancel-hold-panel"
+              className="space-y-2.5 border-t border-[#DC2626]/50 bg-[#1B1317] px-4 py-3 text-xs sm:px-6"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[#F87171]">
+                  <Ban className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Cancel Hold — releases inventory &amp; tracks in customer history</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={cancelHoldSubmitting}
+                  onClick={() => setCancelHoldOpen(false)}
+                  className="text-[11px] text-[#8B949E] hover:text-[#F0F6FC]"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { key: 'deadline', label: 'Missed deadline' },
+                  { key: 'mind', label: 'Changed mind' },
+                  { key: 'noshow', label: 'No-show' },
+                ].map((preset) => (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    disabled={cancelHoldSubmitting}
+                    data-testid={`order-cancel-reason-${preset.key}`}
+                    onClick={() => setCancelHoldReason(preset.label)}
+                    className={`min-h-[26px] rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                      cancelHoldReason === preset.label
+                        ? 'border-[#F87171] bg-[#DC2626]/30 text-[#FEE2E2]'
+                        : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9] hover:border-[#DC2626]/60 hover:text-[#FCA5A5]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                maxLength={240}
+                disabled={cancelHoldSubmitting}
+                aria-label="Cancellation reason"
+                data-testid="order-cancel-reason-input"
+                placeholder="Optional reason (e.g. Missed 4pm deadline, changed mind)..."
+                value={cancelHoldReason}
+                onChange={(e) => setCancelHoldReason(e.target.value)}
+                className="min-h-[34px] w-full rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 text-xs text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#F87171] focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#FCA5A5]">
+                  <input
+                    type="checkbox"
+                    disabled={cancelHoldSubmitting}
+                    data-testid="order-cancel-flag-checkbox"
+                    checked={cancelHoldFlagCustomer}
+                    onChange={(e) => setCancelHoldFlagCustomer(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-[#DC2626]/60 bg-[#0F1419] accent-[#DC2626]"
+                  />
+                  Also flag customer
+                </label>
+                <button
+                  type="button"
+                  disabled={cancelHoldSubmitting}
+                  data-testid="order-cancel-confirm-btn"
+                  onClick={() => void handleSubmitCancelHold()}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md bg-[#DC2626] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#B91C1C] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                  {cancelHoldSubmitting ? 'Cancelling...' : 'Confirm Cancel Hold'}
+                </button>
+              </div>
+            </div>
+          )}
+
         {/* Footer Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#283340] px-4 py-3.5 sm:px-6 sm:py-4">
           {readOnly ? (
@@ -2447,6 +2648,7 @@ export function OrderDetailDrawer({
               <div className="flex flex-wrap items-center gap-2">
                 {onOpenMergeReview &&
                   order.status !== 'ignored' &&
+                  order.status !== 'cancelled' &&
                   (mergeCandidates.likely.length > 0 || mergeCandidates.others.length > 0) && (
                     <button
                       type="button"
@@ -2464,16 +2666,37 @@ export function OrderDetailDrawer({
                       Compare &amp; Merge...
                     </button>
                   )}
-                {order.source === 'odoo' && order.status !== 'ignored' && (
-                  <button
-                    type="button"
-                    data-testid="order-ignore-btn"
-                    onClick={() => void onIgnore(order.id)}
-                    className="min-h-[38px] whitespace-nowrap rounded-md border border-[#283340] bg-[#1E2730] px-3 py-1.5 text-xs font-medium text-[#C9D1D9] hover:border-[#F87171] hover:text-[#F87171]"
-                  >
-                    Dismiss / Ignore
-                  </button>
-                )}
+                {onCancelHold &&
+                  order.status !== 'ignored' &&
+                  order.status !== 'cancelled' &&
+                  !isStandingRecurringOrder(order) && (
+                    <button
+                      type="button"
+                      data-testid="order-cancel-hold-btn"
+                      aria-expanded={cancelHoldOpen}
+                      onClick={() => setCancelHoldOpen((prev) => !prev)}
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        cancelHoldOpen
+                          ? 'border-[#F87171] bg-[#DC2626]/30 text-[#FEE2E2]'
+                          : 'border-[#DC2626]/60 bg-[#DC2626]/12 text-[#F87171] hover:bg-[#DC2626]/25'
+                      }`}
+                    >
+                      <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                      Cancel Hold
+                    </button>
+                  )}
+                {order.source === 'odoo' &&
+                  order.status !== 'ignored' &&
+                  order.status !== 'cancelled' && (
+                    <button
+                      type="button"
+                      data-testid="order-ignore-btn"
+                      onClick={() => void onIgnore(order.id)}
+                      className="min-h-[38px] whitespace-nowrap rounded-md border border-[#283340] bg-[#1E2730] px-3 py-1.5 text-xs font-medium text-[#C9D1D9] hover:border-[#F87171] hover:text-[#F87171]"
+                    >
+                      Dismiss / Ignore
+                    </button>
+                  )}
                 {order.status === 'ignored' && (
                   <button
                     type="button"

@@ -69,7 +69,7 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const mgr = new DatabaseManager(dbPath, backupDir);
     const res = await mgr.init('America/New_York');
 
-    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     expect(res.preMigrateBackup).toBeNull();
     expect(listTrackedItems(mgr.db)).toHaveLength(0);
     expect(listPickupChannels(mgr.db)).toHaveLength(0);
@@ -87,15 +87,15 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const extendedMigrations: Migration[] = [
       ...MIGRATIONS,
       {
-        version: 15,
+        version: 16,
         name: 'add_test_marker_table',
-        sql: 'CREATE TABLE IF NOT EXISTS migration_v15_test (id INTEGER PRIMARY KEY);',
+        sql: 'CREATE TABLE IF NOT EXISTS migration_v16_test (id INTEGER PRIMARY KEY);',
       },
     ];
 
     const mgr2 = new DatabaseManager(dbPath, backupDir, extendedMigrations);
     const res = await mgr2.init('America/New_York');
-    expect(res.appliedVersions).toEqual([15]);
+    expect(res.appliedVersions).toEqual([16]);
     expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
     expect(fs.existsSync(path.join(backupDir, res.preMigrateBackup!))).toBe(true);
     mgr2.close();
@@ -3741,5 +3741,304 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       mgr.close();
     }
   });
+
+  it('upgrades a populated v14 database to v15 without cascading child tables and passes foreign_key_check', async () => {
+    const { dbPath, backupDir } = createTempPaths();
+    const migrationsV14 = MIGRATIONS.filter((m) => m.version <= 14);
+    const mgr14 = new DatabaseManager(dbPath, backupDir, migrationsV14);
+    await mgr14.init('America/New_York');
+
+    const now = '2026-12-05T14:00:00.000Z';
+    const itemId = Number(
+      mgr14.db
+        .prepare(
+          `INSERT INTO tracked_items (name, unit_label, is_active, supply_mode, default_daily_production, global_safety_buffer, include_in_public_snippet, sort_order, created_at, updated_at)
+           VALUES ('Standard Eggs', 'dozens', 1, 'continuous', 10, 2, 1, 0, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    const orderA = Number(
+      mgr14.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, odoo_quotation_id, odoo_quotation_name, created_at, updated_at)
+           VALUES ('odoo', 'pre_approved', 'specific_date', '2026-12-10', 'Alice Upgrade', 701, 'S00701', ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    const orderB = Number(
+      mgr14.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, customer_name, created_at, updated_at)
+           VALUES ('manual', 'waitlist', 'asap', 'Bob Upgrade', ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    mgr14.db
+      .prepare('INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 3)')
+      .run(orderA, itemId);
+    mgr14.db
+      .prepare(
+        `INSERT INTO order_chatter (order_id, odoo_message_id, author_name, message_type, body_text, created_at_utc, created_at_local)
+         VALUES (?, 9901, 'Alice Upgrade', 'comment', 'Keep this chatter!', ?, '2026-12-05 09:00:00')`
+      )
+      .run(orderA, now);
+    mgr14.db
+      .prepare(
+        `INSERT INTO merged_odoo_links (odoo_quotation_id, target_order_id, odoo_quotation_name, merged_at)
+         VALUES (700, ?, 'S00700', ?)`
+      )
+      .run(orderA, now);
+    mgr14.db
+      .prepare(
+        `INSERT INTO dismissed_duplicate_pairs (order_id_a, order_id_b, dismissed_at)
+         VALUES (?, ?, ?)`
+      )
+      .run(Math.min(orderA, orderB), Math.max(orderA, orderB), now);
+    mgr14.close();
+
+    // Reopen with full MIGRATIONS (v15 rebuilds orders table with cancelled status + cancelled_at + cancel_reason)
+    const mgr15 = new DatabaseManager(dbPath, backupDir, MIGRATIONS);
+    try {
+      const res = await mgr15.init('America/New_York');
+      expect(res.appliedVersions).toEqual([15]);
+      expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
+
+      const fkErrors = mgr15.db.pragma('foreign_key_check') as unknown[];
+      expect(fkErrors).toEqual([]);
+
+      const orders = listAllOrders(mgr15.db);
+      expect(orders).toHaveLength(2);
+      const upgradedA = orders.find((o) => o.id === orderA)!;
+      expect(upgradedA.items).toHaveLength(1);
+      expect(upgradedA.items[0].quantity).toBe(3);
+      expect(upgradedA.chatter).toHaveLength(1);
+      expect(upgradedA.chatter[0].bodyText).toBe('Keep this chatter!');
+      expect(upgradedA.mergedOdooNames).toEqual(['S00700']);
+      expect(upgradedA.dismissedDuplicateOrderIds).toEqual([orderB]);
+
+      // Verify cancelled status is now accepted by CHECK constraint
+      mgr15.db
+        .prepare(
+          `UPDATE orders SET status = 'cancelled', cancelled_at = ?, cancel_reason = 'Missed deadline' WHERE id = ?`
+        )
+        .run(now, orderA);
+      const refreshedA = listAllOrders(mgr15.db).find((o) => o.id === orderA)!;
+      expect(refreshedA.status).toBe('cancelled');
+      expect(refreshedA.cancelledAt).toBe(now);
+      expect(refreshedA.cancelReason).toBe('Missed deadline');
+    } finally {
+      mgr15.close();
+    }
+  });
+
+  it('cancels holds with optional reason & customer flag, releases supply, updates customer directory, restores to waitlist, supports Undo, and blocks writes in read-only preview', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    const now = '2026-12-06T16:00:00.000Z';
+    const itemId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO tracked_items (name, unit_label, is_active, supply_mode, default_daily_production, global_safety_buffer, include_in_public_snippet, sort_order, created_at, updated_at)
+           VALUES ('Standard Eggs', 'dozens', 1, 'continuous', 10, 0, 1, 0, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    mgr.db
+      .prepare(
+        `INSERT INTO daily_supply_entries (tracked_item_id, date, actual_on_hand) VALUES (?, '2026-12-06', 10)`
+      )
+      .run(itemId);
+
+    // Pre-approved order slotted for 2026-12-08 (4 dozens)
+    const holdOrderId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, customer_email, odoo_partner_id, pre_approved_at, is_locked, created_at, updated_at)
+           VALUES ('odoo', 'pre_approved', 'specific_date', '2026-12-08', 'Mina Missed', 'mina@example.com', 811, '2026-12-03T16:00:00.000Z', 1, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    mgr.db
+      .prepare('INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 4)')
+      .run(holdOrderId, itemId);
+
+    // Standing order occurrence (must be rejected for cancel-hold)
+    const standingOrderId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, is_locked, created_at, updated_at)
+           VALUES ('standing', 'slotted', 'specific_date', '2026-12-08', 'Standing Sam', 1, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    mgr.db
+      .prepare('INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 2)')
+      .run(standingOrderId, itemId);
+
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => new Date(now),
+    });
+    const server = app.listen(0);
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      // 1. Validation: reject standing orders and >240 char reasons
+      const standingRes = await fetch(`http://127.0.0.1:${port}/api/orders/${standingOrderId}/cancel-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Test' }),
+      });
+      expect(standingRes.status).toBe(400);
+
+      const longReasonRes = await fetch(`http://127.0.0.1:${port}/api/orders/${holdOrderId}/cancel-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'a'.repeat(241) }),
+      });
+      expect(longReasonRes.status).toBe(400);
+
+      // Baseline slotted qty on 2026-12-08 includes holdOrderId (4) + standingOrderId (2) = 6
+      const wsBefore = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        days: Array<{ date: string; byItem: Record<number, { slottedQty: number }> }>;
+      };
+      expect(wsBefore.days.find((d) => d.date === '2026-12-08')?.byItem[itemId].slottedQty).toBe(6);
+
+      // 2. Cancel hold with reason + flagCustomer: true
+      const cancelRes = await fetch(`http://127.0.0.1:${port}/api/orders/${holdOrderId}/cancel-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Missed deadline', flagCustomer: true }),
+      });
+      expect(cancelRes.status).toBe(200);
+      const cancelBody = (await cancelRes.json()) as {
+        status: string;
+        slottedDate: string | null;
+        preApprovedAt: string | null;
+        isLocked: boolean;
+        cancelledAt: string | null;
+        cancelReason: string | null;
+      };
+      expect(cancelBody.status).toBe('cancelled');
+      expect(cancelBody.slottedDate).toBeNull();
+      expect(cancelBody.preApprovedAt).toBeNull();
+      expect(cancelBody.isLocked).toBe(false);
+      expect(cancelBody.cancelledAt).toBe(now);
+      expect(cancelBody.cancelReason).toBe('Missed deadline');
+
+      // 3. Workspace releases the 4 dozens immediately, moves order to cancelledOrders, and flags customer profile
+      const wsAfter = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        orders: Array<{ id: number }>;
+        cancelledOrders: Array<{ id: number; cancelReason: string | null }>;
+        expiredHoldOrders: Array<{ id: number }>;
+        customerProfiles: Array<{ customerKey: string; isFlagged: boolean; flagReason: string | null }>;
+        days: Array<{ date: string; byItem: Record<number, { slottedQty: number }> }>;
+      };
+      expect(wsAfter.orders.some((o) => o.id === holdOrderId)).toBe(false);
+      expect(wsAfter.expiredHoldOrders.some((o) => o.id === holdOrderId)).toBe(false);
+      expect(wsAfter.cancelledOrders).toHaveLength(1);
+      expect(wsAfter.cancelledOrders[0].id).toBe(holdOrderId);
+      expect(wsAfter.cancelledOrders[0].cancelReason).toBe('Missed deadline');
+      expect(wsAfter.days.find((d) => d.date === '2026-12-08')?.byItem[itemId].slottedQty).toBe(2);
+      expect(wsAfter.customerProfiles).toContainEqual(
+        expect.objectContaining({
+          customerKey: 'odoo:811',
+          isFlagged: true,
+          flagReason: 'Missed deadline',
+        })
+      );
+
+      // 4. Customer directory enriches Mina with cancelledCount: 1 and isFlagged: true
+      const dirBody = (await (await fetch(`http://127.0.0.1:${port}/api/customers?q=Mina`)).json()) as {
+        customers: Array<{ name: string; cancelledCount?: number; isFlagged?: boolean }>;
+      };
+      expect(dirBody.customers[0]).toMatchObject({
+        name: 'Mina Missed',
+        cancelledCount: 1,
+        isFlagged: true,
+      });
+
+      // 5. Public snippet never leaks customer name or cancel reason
+      const snippetBody = (await (await fetch(`http://127.0.0.1:${port}/api/snippet?weeks=2`)).json()) as {
+        html: string;
+      };
+      expect(snippetBody.html).not.toContain('Mina Missed');
+      expect(snippetBody.html).not.toContain('Missed deadline');
+
+      // 6. Undo checkpoint rolls back BOTH the cancelled hold AND the customer flag atomically
+      const undoRes = await fetch(`http://127.0.0.1:${port}/api/checkpoints/undo`, { method: 'POST' });
+      expect(undoRes.status).toBe(200);
+      const wsUndone = (await (await fetch(`http://127.0.0.1:${port}/api/workspace`)).json()) as {
+        orders: Array<{ id: number; status: string; slottedDate: string | null }>;
+        cancelledOrders: Array<{ id: number }>;
+        customerProfiles: Array<{ customerKey: string }>;
+      };
+      expect(wsUndone.cancelledOrders).toHaveLength(0);
+      expect(wsUndone.customerProfiles).toHaveLength(0);
+      expect(wsUndone.orders.find((o) => o.id === holdOrderId)).toMatchObject({
+        status: 'pre_approved',
+        slottedDate: '2026-12-08',
+      });
+
+      // 7. Cancel again and Restore to Waitlist via POST /api/orders/:id/restore-cancelled
+      await fetch(`http://127.0.0.1:${port}/api/orders/${holdOrderId}/cancel-hold`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Changed mind', flagCustomer: false }),
+      });
+      const restoreRes = await fetch(
+        `http://127.0.0.1:${port}/api/orders/${holdOrderId}/restore-cancelled`,
+        { method: 'POST' }
+      );
+      expect(restoreRes.status).toBe(200);
+      const restored = (await restoreRes.json()) as {
+        status: string;
+        cancelledAt: string | null;
+        cancelReason: string | null;
+      };
+      expect(restored.status).toBe('waitlist');
+      expect(restored.cancelledAt).toBeNull();
+      expect(restored.cancelReason).toBeNull();
+
+      // 8. Read-only backup preview blocks cancel-hold and restore-cancelled with 409
+      const snap = await mgr.createBackup('manual');
+      await fetch(`http://127.0.0.1:${port}/api/backups/preview/enter`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: snap.filename }),
+      });
+      const blockedCancel = await fetch(
+        `http://127.0.0.1:${port}/api/orders/${holdOrderId}/cancel-hold`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'Blocked' }),
+        }
+      );
+      expect(blockedCancel.status).toBe(409);
+      const blockedRestore = await fetch(
+        `http://127.0.0.1:${port}/api/orders/${holdOrderId}/restore-cancelled`,
+        { method: 'POST' }
+      );
+      expect(blockedRestore.status).toBe(409);
+      await fetch(`http://127.0.0.1:${port}/api/backups/preview/exit`, { method: 'POST' });
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
 });
+
 

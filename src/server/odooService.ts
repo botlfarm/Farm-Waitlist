@@ -731,7 +731,7 @@ export async function syncOdooQuotations(params: {
 
     const localByOdooId = new Map(localOdooRows.map((r) => [r.odoo_quotation_id, r]));
     const syncedLocalOdooIds = localOdooRows
-      .filter((r) => r.status !== 'ignored')
+      .filter((r) => r.status !== 'ignored' && r.status !== 'cancelled')
       .map((r) => r.odoo_quotation_id);
 
     const mergedOdooRows = db
@@ -804,7 +804,7 @@ export async function syncOdooQuotations(params: {
           fullIgnoredExistingIds.push(existing.id);
           return false;
         }
-        return existing.status !== 'ignored';
+        return existing.status !== 'ignored' && existing.status !== 'cancelled';
       }
       if (
         isDateInIgnoredRanges(localOrderDate, settings.odooIgnoredDateRanges) ||
@@ -1151,6 +1151,7 @@ export async function syncOdooQuotations(params: {
     const missingLocalOrders = localOdooRows.filter(
       (r) =>
         r.status !== 'ignored' &&
+        r.status !== 'cancelled' &&
         r.status !== 'confirmed' &&
         !r.odoo_missing_dismissed &&
         !fetchedById.has(r.odoo_quotation_id)

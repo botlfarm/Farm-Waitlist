@@ -1,6 +1,12 @@
 export type SupplyMode = 'continuous' | 'discrete';
 export type OrderSource = 'odoo' | 'manual' | 'standing';
-export type OrderStatus = 'waitlist' | 'slotted' | 'pre_approved' | 'confirmed' | 'ignored';
+export type OrderStatus =
+  | 'waitlist'
+  | 'slotted'
+  | 'pre_approved'
+  | 'confirmed'
+  | 'ignored'
+  | 'cancelled';
 export type OrderTimingType = 'asap' | 'specific_date';
 export type StandingCadence = 'weekly' | 'biweekly' | 'monthly';
 export type AvailabilityTier = 'green' | 'amber' | 'red';
@@ -167,6 +173,8 @@ export interface OrderRecord {
   preApprovedAt: string | null;
   customHoldHours?: number | null;
   holdUntil?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
   standingOrderId: number | null;
   standingOccurrenceDate: string | null;
   odooQuotationId: number | null;
@@ -348,6 +356,7 @@ export interface CustomerProfile {
 export interface CustomerOrderSummary {
   waitlistCount: number;
   completedCount: number;
+  cancelledCount: number;
   inProgressCount: number;
   notCompletedCount: number;
   standingOrderCount: number;
@@ -366,6 +375,7 @@ export interface CustomerSuggestion {
   notes?: string | null;
   waitlistCount?: number;
   completedCount?: number;
+  cancelledCount?: number;
 }
 
 export interface WorkspacePayload {
@@ -386,6 +396,7 @@ export interface WorkspacePayload {
   expiredHoldOrders?: OrderRecord[];
   reconciliationOrders: OrderRecord[];
   ignoredOrders: OrderRecord[];
+  cancelledOrders?: OrderRecord[];
   standingOrders: StandingOrder[];
   customerProfiles?: CustomerProfile[];
   checkpoints: CheckpointSummary[];

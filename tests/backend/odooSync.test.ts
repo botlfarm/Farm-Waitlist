@@ -1902,6 +1902,98 @@ describe('Odoo 19.3 /json/2/ Synchronization, Chatter Filtering & Reconciliation
       mgr.close();
     }
   });
+
+  it('skips locally cancelled Odoo holds on re-sync (never re-imports or triggers missing-quotation reconciliation)', async () => {
+    const mgr = createTempDb();
+    await mgr.init('America/New_York');
+    const now = '2026-12-06T12:00:00.000Z';
+
+    mgr.db
+      .prepare(
+        `INSERT INTO tracked_items (name, unit_label, is_active, supply_mode, default_daily_production, global_safety_buffer, include_in_public_snippet, keyword_rules_json, sort_order, created_at, updated_at)
+         VALUES ('Standard Eggs', 'dozens', 1, 'continuous', 20, 4, 1, '["eggs"]', 0, ?, ?)`
+      )
+      .run(now, now);
+
+    // Insert two locally cancelled Odoo orders: one still present in Odoo (611) and one removed from Odoo (612)
+    mgr.db
+      .prepare(
+        `INSERT INTO orders (source, status, timing_type, customer_name, odoo_quotation_id, odoo_quotation_name, cancelled_at, cancel_reason, created_at, updated_at)
+         VALUES ('odoo', 'cancelled', 'asap', 'Cancelled Keep', 611, 'S00611', ?, 'Missed deadline', ?, ?)`
+      )
+      .run(now, now, now);
+    mgr.db
+      .prepare(
+        `INSERT INTO orders (source, status, timing_type, customer_name, odoo_quotation_id, odoo_quotation_name, cancelled_at, cancel_reason, created_at, updated_at)
+         VALUES ('odoo', 'cancelled', 'asap', 'Cancelled Gone', 612, 'S00612', ?, 'Changed mind', ?, ?)`
+      )
+      .run(now, now, now);
+
+    const mockFetch: FetchLike = async (url) => {
+      if (url.endsWith('/json/2/sale.order/search_read')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 611,
+              name: 'S00611',
+              state: 'draft',
+              create_date: '2026-12-05 14:00:00',
+              date_order: '2026-12-05 14:00:00',
+              commitment_date: false,
+              partner_id: [6110, 'Cancelled Keep'],
+              note: false,
+              order_line: [6111],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/json/2/sale.order.line/search_read')) {
+        return new Response(
+          JSON.stringify([
+            { id: 6111, order_id: [611, 'S00611'], name: 'Standard Eggs', product_uom_qty: 2 },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/json/2/res.partner/search_read')) {
+        return new Response(
+          JSON.stringify([{ id: 6110, name: 'Cancelled Keep', email: 'ck@example.com', phone: false }]),
+          { status: 200 }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    };
+
+    const res = await syncOdooQuotations({
+      db: mgr.db,
+      odoo: {
+        url: 'https://demo.odoo.example',
+        db: 'farm_db',
+        apiKey: 'secret-key',
+        source: 'env',
+      },
+      settings: mgr.getSettings(),
+      trackedItems: listTrackedItems(mgr.db),
+      channels: listPickupChannels(mgr.db),
+      fetchFn: mockFetch,
+    });
+
+    expect(res.syncLog.status).toBe('success');
+    expect(res.syncLog.importedCount).toBe(0);
+    expect(res.syncLog.updatedCount).toBe(0);
+    expect(res.syncLog.flaggedMissingCount).toBe(0);
+
+    const orders = listAllOrders(mgr.db);
+    expect(orders).toHaveLength(2);
+    for (const ord of orders) {
+      expect(ord.status).toBe('cancelled');
+      expect(ord.odooMissingFlagged).toBe(false);
+    }
+
+    mgr.close();
+  });
 });
+
 
 

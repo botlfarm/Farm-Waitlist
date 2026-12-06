@@ -223,13 +223,16 @@ export function QuickAddOrderModal({
             if (!matchedProfile?.isFlagged && !matchedProfile?.notes && summary.waitlistCount === 0) {
               return null;
             }
+            const hasCancellations = summary.cancelledCount > 0;
             return (
               <div
                 data-testid="quick-add-customer-warning"
                 className={`rounded-md border px-3 py-2.5 text-xs ${
                   matchedProfile?.isFlagged
                     ? 'border-[#DC2626]/60 bg-[#DC2626]/10 text-[#FCA5A5]'
-                    : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9]'
+                    : hasCancellations
+                      ? 'border-[#DC2626]/40 bg-[#DC2626]/5 text-[#E6EDF3]'
+                      : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9]'
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -247,12 +250,22 @@ export function QuickAddOrderModal({
                       </>
                     )}
                     {!matchedProfile?.isFlagged && (
-                      <span className="text-[#E6EDF3]">Returning Customer</span>
+                      <span className={hasCancellations ? 'text-[#FCA5A5]' : 'text-[#E6EDF3]'}>
+                        Returning Customer
+                      </span>
                     )}
                   </div>
                   <span className="font-mono text-[11px] tabular-nums text-[#C9D1D9]">
                     Waitlists: {summary.waitlistCount} · Completed: {summary.completedCount}
                     {summary.completionRate !== null ? ` (${summary.completionRate}%)` : ''}
+                    {hasCancellations && (
+                      <>
+                        {' · '}
+                        <span className="font-semibold text-[#F87171]">
+                          Cancelled: {summary.cancelledCount}
+                        </span>
+                      </>
+                    )}
                   </span>
                 </div>
                 {matchedProfile?.notes && (

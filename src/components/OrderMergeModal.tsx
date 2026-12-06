@@ -55,6 +55,8 @@ function formatStatusLabel(status: OrderRecord['status']): string {
       return 'Slotted';
     case 'ignored':
       return 'Ignored';
+    case 'cancelled':
+      return 'Cancelled';
     default:
       return 'Waitlist';
   }
@@ -68,6 +70,8 @@ function statusColorClass(status: OrderRecord['status']): string {
       return 'text-[#FBBF24]';
     case 'slotted':
       return 'text-[#38BDF8]';
+    case 'cancelled':
+      return 'text-[#F87171]';
     default:
       return 'text-[#C9D1D9]';
   }
@@ -377,6 +381,7 @@ export function OrderMergeModal({
         (o) =>
           o.id !== targetOrder.id &&
           o.status !== 'ignored' &&
+          o.status !== 'cancelled' &&
           !isStandingRecurringOrder(o) &&
           !matchIds.has(o.id)
       );
@@ -385,7 +390,11 @@ export function OrderMergeModal({
 
     const dismissedSet = new Set<number>(targetOrder.dismissedDuplicateOrderIds ?? []);
     const eligible = allOrders.filter(
-      (o) => o.id !== targetOrder.id && o.status !== 'ignored' && !isStandingRecurringOrder(o)
+      (o) =>
+        o.id !== targetOrder.id &&
+        o.status !== 'ignored' &&
+        o.status !== 'cancelled' &&
+        !isStandingRecurringOrder(o)
     );
     const likelyScored: Array<{ cand: OrderRecord; score: number }> = [];
     const others: OrderRecord[] = [];

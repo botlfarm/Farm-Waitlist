@@ -145,14 +145,15 @@ export function getCustomerOrders(
 
 /**
  * Computes customer reliability & waitlist completion statistics across all orders (including ignored
- * waitlist entries) and optional standing rules.
+ * and deliberately cancelled holds) and optional standing rules.
  *
  * - `waitlistCount`: non-standing orders (Odoo + manual, including ignored/cancelled)
  * - `completedCount`: non-standing orders with `status === 'confirmed'`
+ * - `cancelledCount`: non-standing orders deliberately marked `status === 'cancelled'`
  * - `inProgressCount`: active non-standing orders still in `waitlist` / `slotted` / `pre_approved`
  *   that are not cancelled/missing in Odoo and not past their pickup date
- * - `notCompletedCount`: non-standing orders that were ignored, cancelled/missing in Odoo without
- *   being confirmed, or missed past their scheduled pickup date without being confirmed
+ * - `notCompletedCount`: non-standing orders that were deliberately cancelled, ignored,
+ *   cancelled/missing in Odoo without being confirmed, or missed past their scheduled pickup date
  * - `standingOrderCount`: active or paused standing recurring rules matching the customer
  */
 export function computeCustomerSummary(
@@ -165,6 +166,7 @@ export function computeCustomerSummary(
 
   let waitlistCount = 0;
   let completedCount = 0;
+  let cancelledCount = 0;
   let inProgressCount = 0;
   let notCompletedCount = 0;
 
@@ -175,6 +177,9 @@ export function computeCustomerSummary(
     waitlistCount += 1;
     if (order.status === 'confirmed') {
       completedCount += 1;
+    } else if (order.status === 'cancelled') {
+      cancelledCount += 1;
+      notCompletedCount += 1;
     } else if (
       order.status === 'ignored' ||
       order.odooMissingFlagged ||
@@ -206,6 +211,7 @@ export function computeCustomerSummary(
   return {
     waitlistCount,
     completedCount,
+    cancelledCount,
     inProgressCount,
     notCompletedCount,
     standingOrderCount,

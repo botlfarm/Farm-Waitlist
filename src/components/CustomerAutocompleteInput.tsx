@@ -279,6 +279,14 @@ export function CustomerAutocompleteInput({
                           {cust.completedCount ?? 0}/{cust.waitlistCount} completed
                         </span>
                       )}
+                      {(cust.cancelledCount ?? 0) > 0 && (
+                        <span
+                          data-testid={`customer-option-cancelled-${idx}`}
+                          className="shrink-0 font-mono text-[10px] font-semibold tabular-nums text-[#F87171]"
+                        >
+                          {cust.cancelledCount} cancelled
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

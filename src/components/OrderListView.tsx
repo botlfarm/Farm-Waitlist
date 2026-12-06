@@ -9,6 +9,7 @@ import {
   DEFAULT_TIMEZONE,
   addDays,
   compareWaitlistOrders,
+  formatDateKeyInTimezone,
   formatFullDisplayDate,
   formatShortCalendarDate,
   getMondayOfWeek,
@@ -23,7 +24,7 @@ import type {
 } from '../shared/types';
 import { CustomerFlagBadge } from './CustomerFlagBadge';
 
-type DateScope = 'upcoming' | 'week' | 'all' | 'unslotted';
+type DateScope = 'upcoming' | 'week' | 'all' | 'unslotted' | 'cancelled';
 type FilterableOrderStatus = Exclude<OrderStatus, 'ignored'>;
 
 interface OrderListViewProps {
@@ -31,6 +32,7 @@ interface OrderListViewProps {
   timezone?: string;
   orders: OrderRecord[];
   ignoredOrders?: OrderRecord[];
+  cancelledOrders?: OrderRecord[];
   customerProfiles?: CustomerProfile[];
   items: TrackedItem[];
   channels: PickupChannel[];
@@ -43,6 +45,7 @@ const STATUS_LABELS: Record<OrderStatus, string> = {
   pre_approved: 'Pre-Approved',
   slotted: 'Slotted',
   waitlist: 'Waitlist',
+  cancelled: 'Cancelled',
   ignored: 'Ignored',
 };
 
@@ -51,6 +54,7 @@ const FILTERABLE_STATUS_OPTIONS: Array<{ value: FilterableOrderStatus; label: st
   { value: 'pre_approved', label: 'Pre-Approved' },
   { value: 'slotted', label: 'Slotted' },
   { value: 'waitlist', label: 'Waitlist' },
+  { value: 'cancelled', label: 'Cancelled' },
 ];
 
 function formatQty(value: number): string {
@@ -66,6 +70,8 @@ function getStatusClasses(status: OrderStatus): string {
       return 'border-[#D97706]/60 bg-[#D97706]/15 text-[#FBBF24]';
     case 'slotted':
       return 'border-[#38BDF8]/50 bg-[#0EA5E9]/15 text-[#38BDF8]';
+    case 'cancelled':
+      return 'border-[#DC2626]/60 bg-[#DC2626]/15 text-[#F87171]';
     case 'waitlist':
       return 'border-[#283340] bg-[#0F1419] text-[#C9D1D9]';
     default:
@@ -229,6 +235,7 @@ export function OrderListView({
   timezone = DEFAULT_TIMEZONE,
   orders,
   ignoredOrders = [],
+  cancelledOrders = [],
   customerProfiles = [],
   items,
   channels,
@@ -244,8 +251,8 @@ export function OrderListView({
   const [copied, setCopied] = useState(false);
 
   const allOrdersForSummary = useMemo(
-    () => [...orders, ...ignoredOrders],
-    [orders, ignoredOrders]
+    () => [...orders, ...ignoredOrders, ...cancelledOrders],
+    [orders, ignoredOrders, cancelledOrders]
   );
 
   const hasFlaggedProfiles = useMemo(
@@ -286,8 +293,16 @@ export function OrderListView({
 
   const filteredOrders = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
+    const includeCancelledInPool =
+      scope === 'cancelled' || selectedStatuses.includes('cancelled');
+    const sourcePool =
+      scope === 'cancelled'
+        ? cancelledOrders
+        : includeCancelledInPool
+          ? [...orders, ...cancelledOrders]
+          : orders;
 
-    const matches = orders.filter((order) => {
+    const matches = sourcePool.filter((order) => {
       if (order.status === 'ignored') return false;
 
       if (
@@ -317,7 +332,9 @@ export function OrderListView({
         if (!prof?.isFlagged) return false;
       }
 
-      if (scope === 'upcoming') {
+      if (scope === 'cancelled') {
+        if (order.status !== 'cancelled') return false;
+      } else if (scope === 'upcoming') {
         if (order.slottedDate && order.slottedDate < today) {
           return false;
         }
@@ -341,6 +358,7 @@ export function OrderListView({
           channelName,
           order.freeTextPickup ?? '',
           order.notes ?? '',
+          order.cancelReason ?? '',
           order.slottedDate ?? '',
           order.requestedDate ?? '',
         ]
@@ -351,6 +369,15 @@ export function OrderListView({
 
       return true;
     });
+
+    if (scope === 'cancelled') {
+      return matches.sort((a, b) => {
+        const tsA = a.cancelledAt || a.updatedAt;
+        const tsB = b.cancelledAt || b.updatedAt;
+        if (tsA !== tsB) return tsB.localeCompare(tsA);
+        return b.id - a.id;
+      });
+    }
 
     return matches.sort((a, b) => {
       // Slotted orders chronologically first, then unslotted orders
@@ -368,6 +395,7 @@ export function OrderListView({
     });
   }, [
     orders,
+    cancelledOrders,
     selectedStatuses,
     selectedChannels,
     flaggedOnly,
@@ -473,6 +501,7 @@ export function OrderListView({
     { id: 'week', label: 'This Week' },
     { id: 'unslotted', label: 'Unslotted Only' },
     { id: 'all', label: 'All Dates' },
+    { id: 'cancelled', label: `Cancelled (${cancelledOrders.length})` },
   ];
 
   return (
@@ -517,6 +546,7 @@ export function OrderListView({
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Date Scope">
             {SCOPE_BUTTONS.map((btn) => {
               const active = scope === btn.id;
+              const isCancelledTab = btn.id === 'cancelled';
               return (
                 <button
                   key={btn.id}
@@ -525,8 +555,12 @@ export function OrderListView({
                   onClick={() => setScope(btn.id)}
                   className={`min-h-[34px] rounded-md border px-3 py-1 text-xs font-medium transition-colors ${
                     active
-                      ? 'border-[#38BDF8] bg-[#0EA5E9]/20 text-[#F0F6FC]'
-                      : 'border-[#283340] bg-[#0F1419] text-[#8B949E] hover:text-[#E6EDF3]'
+                      ? isCancelledTab
+                        ? 'border-[#DC2626]/80 bg-[#DC2626]/20 text-[#FCA5A5]'
+                        : 'border-[#38BDF8] bg-[#0EA5E9]/20 text-[#F0F6FC]'
+                      : isCancelledTab && cancelledOrders.length > 0
+                        ? 'border-[#283340] bg-[#0F1419] text-[#FCA5A5]/85 hover:border-[#DC2626]/60 hover:text-[#FCA5A5]'
+                        : 'border-[#283340] bg-[#0F1419] text-[#8B949E] hover:text-[#E6EDF3]'
                   }`}
                 >
                   {btn.label}
@@ -753,7 +787,25 @@ export function OrderListView({
                       className="cursor-pointer transition-colors hover:bg-[#1E2730]/80"
                     >
                       <td className="px-4 py-3 whitespace-nowrap align-middle">
-                        {order.slottedDate ? (
+                        {order.status === 'cancelled' ? (
+                          <div>
+                            <div className="font-medium text-[#FCA5A5] tabular-nums">
+                              Cancelled{' '}
+                              {order.cancelledAt
+                                ? formatShortCalendarDate(
+                                    formatDateKeyInTimezone(new Date(order.cancelledAt), timezone)
+                                  )
+                                : formatShortCalendarDate(
+                                    formatDateKeyInTimezone(new Date(order.updatedAt), timezone)
+                                  )}
+                            </div>
+                            {order.requestedDate && (
+                              <div className="mt-0.5 text-[11px] text-[#8B949E]">
+                                Requested {formatShortCalendarDate(order.requestedDate)}
+                              </div>
+                            )}
+                          </div>
+                        ) : order.slottedDate ? (
                           <div>
                             <div className="flex items-center gap-2">
                               <span className="font-medium text-[#F0F6FC] tabular-nums">
@@ -808,10 +860,15 @@ export function OrderListView({
                             custIdentity,
                             customerProfiles
                           );
-                          const custSummary =
-                            custProfile?.isFlagged || custProfile?.notes
-                              ? computeCustomerSummary(custIdentity, allOrdersForSummary, [], today)
-                              : null;
+                          const custSummary = computeCustomerSummary(
+                            custIdentity,
+                            allOrdersForSummary,
+                            [],
+                            today
+                          );
+                          const showReliabilityStats =
+                            Boolean(custProfile?.isFlagged || custProfile?.notes) ||
+                            custSummary.cancelledCount > 0;
                           return (
                             <>
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -839,9 +896,17 @@ export function OrderListView({
                                 {order.source === 'standing' && (
                                   <span className="text-[10px] text-[#38BDF8]">Standing</span>
                                 )}
-                                {custSummary && custSummary.waitlistCount > 0 && (
+                                {showReliabilityStats && custSummary.waitlistCount > 0 && (
                                   <span className="font-mono text-[10px] tabular-nums text-[#9BA3AE]">
                                     {custSummary.completedCount}/{custSummary.waitlistCount} completed
+                                  </span>
+                                )}
+                                {custSummary.cancelledCount > 0 && (
+                                  <span
+                                    data-testid={`customer-cancel-count-list-${order.id}`}
+                                    className="font-mono text-[10px] font-semibold tabular-nums text-[#F87171]"
+                                  >
+                                    {custSummary.cancelledCount} cancelled
                                   </span>
                                 )}
                                 {order.notes && (
@@ -873,6 +938,15 @@ export function OrderListView({
                         >
                           {STATUS_LABELS[order.status]}
                         </span>
+                        {order.status === 'cancelled' && order.cancelReason && (
+                          <div
+                            data-testid={`order-list-cancel-reason-${order.id}`}
+                            className="mt-0.5 max-w-[180px] truncate text-[10px] text-[#FCA5A5]/90"
+                            title={order.cancelReason}
+                          >
+                            {order.cancelReason}
+                          </div>
+                        )}
                       </td>
 
                       {activeItems.map((item) => {
@@ -944,13 +1018,23 @@ export function OrderListView({
                     <div>
                       <div className="flex items-center gap-1.5 text-xs font-medium text-[#38BDF8] tabular-nums">
                         <span>
-                          {order.slottedDate
-                            ? formatFullDisplayDate(order.slottedDate)
-                            : `Arrived ${getOrderArrivalInfo(order, timezone, today).shortLabel} · ${
-                                order.requestedDate
-                                  ? `Req ${formatShortCalendarDate(order.requestedDate)}`
-                                  : 'ASAP'
-                              }`}
+                          {order.status === 'cancelled'
+                            ? `Cancelled ${
+                                order.cancelledAt
+                                  ? formatShortCalendarDate(
+                                      formatDateKeyInTimezone(new Date(order.cancelledAt), timezone)
+                                    )
+                                  : formatShortCalendarDate(
+                                      formatDateKeyInTimezone(new Date(order.updatedAt), timezone)
+                                    )
+                              }`
+                            : order.slottedDate
+                              ? formatFullDisplayDate(order.slottedDate)
+                              : `Arrived ${getOrderArrivalInfo(order, timezone, today).shortLabel} · ${
+                                  order.requestedDate
+                                    ? `Req ${formatShortCalendarDate(order.requestedDate)}`
+                                    : 'ASAP'
+                                }`}
                         </span>
                         {isToday && (
                           <span className="rounded bg-[#0EA5E9]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#38BDF8]">
@@ -963,7 +1047,10 @@ export function OrderListView({
                           </span>
                         )}
                       </div>
-                      {order.requestedDate && (
+                      {order.status === 'cancelled' && order.cancelReason && (
+                        <p className="mt-0.5 text-[11px] text-[#FCA5A5]">{order.cancelReason}</p>
+                      )}
+                      {order.requestedDate && order.status !== 'cancelled' && (
                         <p className="mt-0.5 text-[11px] font-semibold text-[#FBBF24]">
                           Requested Pickup: {formatShortCalendarDate(order.requestedDate)}
                         </p>

@@ -160,6 +160,8 @@ interface RawOrderRow {
   pre_approved_at: string | null;
   custom_hold_hours?: number | null;
   hold_until?: string | null;
+  cancelled_at?: string | null;
+  cancel_reason?: string | null;
   standing_order_id: number | null;
   standing_occurrence_date: string | null;
   odoo_quotation_id: number | null;
@@ -286,6 +288,8 @@ function hydrateOrders(db: Database.Database, rows: RawOrderRow[]): OrderRecord[
         ? Math.round(r.custom_hold_hours)
         : null,
     holdUntil: r.hold_until ?? null,
+    cancelledAt: r.cancelled_at ?? null,
+    cancelReason: r.cancel_reason?.trim() ? r.cancel_reason.trim() : null,
     standingOrderId: r.standing_order_id,
     standingOccurrenceDate: r.standing_occurrence_date,
     odooQuotationId: r.odoo_quotation_id,
@@ -521,6 +525,7 @@ export function listCustomerDirectory(
       notes: profile?.notes ? profile.notes : null,
       waitlistCount: summary.waitlistCount,
       completedCount: summary.completedCount,
+      cancelledCount: summary.cancelledCount,
     };
   });
 

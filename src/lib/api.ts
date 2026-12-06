@@ -391,6 +391,18 @@ export const api = {
   releaseHold: (id: number) =>
     requestJson<OrderRecord>(`./api/orders/${id}/release-hold`, { method: 'POST' }),
 
+  cancelHoldOrder: (
+    id: number,
+    payload?: { reason?: string | null; flagCustomer?: boolean }
+  ) =>
+    requestJson<OrderRecord>(`./api/orders/${id}/cancel-hold`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  restoreCancelledOrder: (id: number) =>
+    requestJson<OrderRecord>(`./api/orders/${id}/restore-cancelled`, { method: 'POST' }),
+
   ignoreOrder: (id: number) =>
     requestJson<OrderRecord>(`./api/orders/${id}/ignore`, { method: 'POST' }),
 

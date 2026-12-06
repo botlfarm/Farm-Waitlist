@@ -22,6 +22,7 @@ export interface Migration {
   version: number;
   name: string;
   sql: string;
+  disableForeignKeys?: boolean;
 }
 
 const DEFAULT_EMAIL_TEMPLATE_BODY =
@@ -451,7 +452,103 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_customer_profiles_flagged ON customer_profiles(is_flagged);
     `,
   },
+  {
+    version: 15,
+    name: 'add_order_cancelled_status',
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE orders_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('odoo', 'manual', 'standing')),
+        status TEXT NOT NULL DEFAULT 'waitlist' CHECK (status IN ('waitlist', 'slotted', 'pre_approved', 'confirmed', 'ignored', 'cancelled')),
+        timing_type TEXT NOT NULL DEFAULT 'asap' CHECK (timing_type IN ('asap', 'specific_date')),
+        requested_date TEXT,
+        slotted_date TEXT,
+        is_locked INTEGER NOT NULL DEFAULT 0,
+        customer_name TEXT NOT NULL,
+        customer_name_overridden INTEGER NOT NULL DEFAULT 0,
+        customer_email TEXT,
+        customer_phone TEXT,
+        pickup_channel_id INTEGER,
+        free_text_pickup TEXT,
+        notes TEXT,
+        pre_approved_at TEXT,
+        standing_order_id INTEGER,
+        standing_occurrence_date TEXT,
+        odoo_quotation_id INTEGER UNIQUE,
+        odoo_quotation_name TEXT,
+        odoo_partner_id INTEGER,
+        odoo_created_at_local TEXT,
+        odoo_raw_notes TEXT,
+        odoo_raw_lines_json TEXT NOT NULL DEFAULT '[]',
+        odoo_updated_after_slot INTEGER NOT NULL DEFAULT 0,
+        odoo_missing_flagged INTEGER NOT NULL DEFAULT 0,
+        odoo_suggested_confirmed_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        waitlist_sort_order INTEGER,
+        odoo_missing_dismissed INTEGER NOT NULL DEFAULT 0,
+        custom_hold_hours INTEGER,
+        hold_until TEXT,
+        cancelled_at TEXT,
+        cancel_reason TEXT,
+        FOREIGN KEY (pickup_channel_id) REFERENCES pickup_channels(id) ON DELETE SET NULL,
+        FOREIGN KEY (standing_order_id) REFERENCES standing_orders(id) ON DELETE SET NULL
+      );
+
+      INSERT INTO orders_new (
+        id, source, status, timing_type, requested_date, slotted_date, is_locked,
+        customer_name, customer_name_overridden, customer_email, customer_phone,
+        pickup_channel_id, free_text_pickup, notes, pre_approved_at,
+        standing_order_id, standing_occurrence_date, odoo_quotation_id,
+        odoo_quotation_name, odoo_partner_id, odoo_created_at_local,
+        odoo_raw_notes, odoo_raw_lines_json, odoo_updated_after_slot,
+        odoo_missing_flagged, odoo_suggested_confirmed_json, created_at, updated_at,
+        waitlist_sort_order, odoo_missing_dismissed, custom_hold_hours, hold_until,
+        cancelled_at, cancel_reason
+      )
+      SELECT
+        id, source, status, timing_type, requested_date, slotted_date, is_locked,
+        customer_name, customer_name_overridden, customer_email, customer_phone,
+        pickup_channel_id, free_text_pickup, notes, pre_approved_at,
+        standing_order_id, standing_occurrence_date, odoo_quotation_id,
+        odoo_quotation_name, odoo_partner_id, odoo_created_at_local,
+        odoo_raw_notes, odoo_raw_lines_json, odoo_updated_after_slot,
+        odoo_missing_flagged, odoo_suggested_confirmed_json, created_at, updated_at,
+        waitlist_sort_order, odoo_missing_dismissed, custom_hold_hours, hold_until,
+        NULL, NULL
+      FROM orders;
+
+      DROP TABLE orders;
+      ALTER TABLE orders_new RENAME TO orders;
+
+      CREATE INDEX IF NOT EXISTS idx_orders_slotted_date ON orders(slotted_date);
+      CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+      CREATE INDEX IF NOT EXISTS idx_orders_standing ON orders(standing_order_id, standing_occurrence_date);
+    `,
+  },
 ];
+
+function applyMigration(db: Database.Database, migration: Migration): void {
+  if (migration.disableForeignKeys) {
+    db.pragma('foreign_keys = OFF');
+  }
+  try {
+    const runMigration = db.transaction(() => {
+      db.exec(migration.sql);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        migration.version,
+        migration.name,
+        new Date().toISOString()
+      );
+    });
+    runMigration();
+  } finally {
+    if (migration.disableForeignKeys) {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+}
 
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
 const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]+\.db$/;
@@ -701,13 +798,7 @@ export class DatabaseManager {
         const appliedSet = new Set(appliedRows.map((r) => r.version));
         const pending = this.migrations.filter((m) => !appliedSet.has(m.version));
         for (const migration of pending) {
-          const runMigration = prepDb.transaction(() => {
-            prepDb.exec(migration.sql);
-            prepDb
-              .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-              .run(migration.version, migration.name, new Date().toISOString());
-          });
-          runMigration();
+          applyMigration(prepDb, migration);
         }
         // Ensure default settings rows exist in temp copy if previewing a very early backup
         const defaults: AppSettings = {
@@ -808,13 +899,7 @@ export class DatabaseManager {
 
     const appliedVersions: number[] = [];
     for (const migration of pending) {
-      const runMigration = this._db.transaction(() => {
-        this._db.exec(migration.sql);
-        this._db
-          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(migration.version, migration.name, new Date().toISOString());
-      });
-      runMigration();
+      applyMigration(this._db, migration);
       appliedVersions.push(migration.version);
     }
 
@@ -1210,7 +1295,7 @@ export class DatabaseManager {
         .prepare('SELECT COUNT(*) AS count FROM tracked_items WHERE is_active = 1')
         .get() as { count: number };
       const ordersRow = this._db
-        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status != 'ignored'")
+        .prepare("SELECT COUNT(*) AS count FROM orders WHERE status NOT IN ('ignored', 'cancelled')")
         .get() as { count: number };
 
       return {

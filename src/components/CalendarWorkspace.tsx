@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  Ban,
   Bookmark,
   Calendar,
   CalendarClock,
@@ -36,7 +37,11 @@ import {
   findMatchingCustomerProfile,
 } from '../shared/customerProfiles';
 import { formatQty, resolveOrderHoldStatus } from '../shared/generators';
-import { findReplacementCandidates, resolveMergeDateOptions } from '../shared/orderMatching';
+import {
+  findReplacementCandidates,
+  isStandingRecurringOrder,
+  resolveMergeDateOptions,
+} from '../shared/orderMatching';
 import { CustomerFlagBadge } from './CustomerFlagBadge';
 import {
   channelHasScheduleRestriction,
@@ -98,6 +103,10 @@ interface CalendarWorkspaceProps {
   ) => Promise<void>;
   onBumpOrder?: (orderId: number, targetDate?: string) => Promise<void>;
   onReleaseHold: (orderId: number) => Promise<void>;
+  onCancelHold?: (
+    orderId: number,
+    payload?: { reason?: string | null; flagCustomer?: boolean }
+  ) => Promise<void>;
   onRestoreIgnored: (orderId: number) => Promise<void>;
   onReorderWaitlist?: (orderIds: number[]) => Promise<void>;
   onResetWaitlistOrder?: () => Promise<void>;
@@ -131,6 +140,8 @@ function statusTextStyle(status: OrderRecord['status']): { label: string; classN
       return { label: 'Slotted', className: 'text-[#38BDF8]' };
     case 'ignored':
       return { label: 'Ignored', className: 'text-[#8B949E]' };
+    case 'cancelled':
+      return { label: 'Cancelled', className: 'text-[#F87171]' };
     default:
       return { label: 'Waitlist', className: 'text-[#C9D1D9]' };
   }
@@ -183,6 +194,7 @@ export function CalendarWorkspace({
   onExtendHold,
   onBumpOrder,
   onReleaseHold,
+  onCancelHold,
   onRestoreIgnored,
   onReorderWaitlist,
   onResetWaitlistOrder,
@@ -212,6 +224,10 @@ export function CalendarWorkspace({
   const [extendCustomHours, setExtendCustomHours] = useState<string>('24');
   const [extendUntilDate, setExtendUntilDate] = useState<string>('');
   const [extendSubmitting, setExtendSubmitting] = useState(false);
+  const [cancellingHoldOrderId, setCancellingHoldOrderId] = useState<number | null>(null);
+  const [cancelHoldReason, setCancelHoldReason] = useState<string>('');
+  const [cancelHoldFlagCustomer, setCancelHoldFlagCustomer] = useState<boolean>(false);
+  const [cancelHoldSubmitting, setCancelHoldSubmitting] = useState<boolean>(false);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
   const calendarScrollRef = useRef<HTMLDivElement | null>(null);
   const queueCardRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -1224,9 +1240,21 @@ export function CalendarWorkspace({
             setExtendingHoldOrderId(null);
             return;
           }
+          setCancellingHoldOrderId(null);
           setExtendingHoldOrderId(order.id);
           setExtendCustomHours('24');
           setExtendUntilDate(addDays(workspace.today, 2));
+        };
+
+        const handleOpenCancelPanel = (order: OrderRecord) => {
+          if (cancellingHoldOrderId === order.id) {
+            setCancellingHoldOrderId(null);
+            return;
+          }
+          setExtendingHoldOrderId(null);
+          setCancellingHoldOrderId(order.id);
+          setCancelHoldReason('');
+          setCancelHoldFlagCustomer(false);
         };
 
         const handleSubmitExtend = async (
@@ -1243,6 +1271,22 @@ export function CalendarWorkspace({
           }
         };
 
+        const handleSubmitCancelHold = async (orderId: number) => {
+          if (!onCancelHold || readOnly || cancelHoldSubmitting) return;
+          setCancelHoldSubmitting(true);
+          try {
+            await onCancelHold(orderId, {
+              reason: cancelHoldReason.trim() || null,
+              flagCustomer: cancelHoldFlagCustomer,
+            });
+            setCancellingHoldOrderId(null);
+            setCancelHoldReason('');
+            setCancelHoldFlagCustomer(false);
+          } finally {
+            setCancelHoldSubmitting(false);
+          }
+        };
+
         return (
           <div
             data-testid="overdue-banner"
@@ -1254,7 +1298,7 @@ export function CalendarWorkspace({
                   <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
                     Needs Attention ({attentionOrders.length}) — Confirm unconfirmed orders, extend
-                    hold, bump forward, or release hold:
+                    hold, bump forward, return to waitlist, or cancel hold:
                   </span>
                 </div>
                 <span className="text-[11px] text-[#FCA5A5]/80">
@@ -1300,6 +1344,7 @@ export function CalendarWorkspace({
                             ? `Hold cutoff (${holdStatus.effectiveHoldHours}h custom) passed`
                             : `Hold cutoff (${holdThreshold}h) passed`;
                   const isExtendOpen = extendingHoldOrderId === order.id;
+                  const isCancelOpen = cancellingHoldOrderId === order.id;
                   const parsedCustomExtendHours = Number(extendCustomHours);
                   const canApplyCustomHours =
                     Number.isFinite(parsedCustomExtendHours) &&
@@ -1407,6 +1452,23 @@ export function CalendarWorkspace({
                           >
                             Return to Waitlist
                           </button>
+                          {onCancelHold && !isStandingRecurringOrder(order) && (
+                            <button
+                              type="button"
+                              disabled={readOnly}
+                              data-testid={`overdue-cancel-hold-${order.id}`}
+                              aria-expanded={isCancelOpen}
+                              onClick={() => handleOpenCancelPanel(order)}
+                              className={`inline-flex min-h-[28px] items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                                isCancelOpen
+                                  ? 'border-[#F87171] bg-[#DC2626]/30 text-[#FEE2E2]'
+                                  : 'border-[#DC2626]/60 bg-[#DC2626]/15 text-[#F87171] hover:bg-[#DC2626]/25'
+                              }`}
+                            >
+                              <Ban className="h-3 w-3" aria-hidden="true" />
+                              Cancel Hold
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -1495,6 +1557,81 @@ export function CalendarWorkspace({
                           >
                             Cancel
                           </button>
+                        </div>
+                      )}
+
+                      {isCancelOpen && onCancelHold && !isStandingRecurringOrder(order) && (
+                        <div
+                          data-testid={`overdue-cancel-panel-${order.id}`}
+                          className="flex flex-col gap-2 rounded border border-[#DC2626]/50 bg-[#161D24] px-3 py-2.5 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[#FCA5A5]">
+                              Cancel reason (optional):
+                            </span>
+                            {[
+                              { key: 'deadline', label: 'Missed deadline' },
+                              { key: 'mind', label: 'Changed mind' },
+                              { key: 'noshow', label: 'No-show' },
+                            ].map((preset) => (
+                              <button
+                                key={preset.key}
+                                type="button"
+                                disabled={readOnly || cancelHoldSubmitting}
+                                data-testid={`overdue-cancel-reason-${preset.key}-${order.id}`}
+                                onClick={() => setCancelHoldReason(preset.label)}
+                                className={`min-h-[24px] rounded border px-2 py-0.5 font-medium transition-colors ${
+                                  cancelHoldReason === preset.label
+                                    ? 'border-[#F87171] bg-[#DC2626]/30 text-[#FEE2E2]'
+                                    : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9] hover:border-[#DC2626]/50 hover:text-[#FCA5A5]'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              maxLength={240}
+                              disabled={readOnly || cancelHoldSubmitting}
+                              aria-label="Cancellation reason"
+                              data-testid={`overdue-cancel-reason-input-${order.id}`}
+                              placeholder="Optional note (e.g. Missed 4pm deadline, changed mind)..."
+                              value={cancelHoldReason}
+                              onChange={(e) => setCancelHoldReason(e.target.value)}
+                              className="h-[28px] min-w-[200px] flex-1 rounded border border-[#283340] bg-[#0F1419] px-2 text-[11px] text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#F87171] focus:outline-none"
+                            />
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[#FCA5A5]">
+                              <input
+                                type="checkbox"
+                                disabled={readOnly || cancelHoldSubmitting}
+                                data-testid={`overdue-cancel-flag-checkbox-${order.id}`}
+                                checked={cancelHoldFlagCustomer}
+                                onChange={(e) => setCancelHoldFlagCustomer(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-[#DC2626]/60 bg-[#0F1419] accent-[#DC2626]"
+                              />
+                              Also flag customer
+                            </label>
+                            <button
+                              type="button"
+                              disabled={readOnly || cancelHoldSubmitting}
+                              data-testid={`overdue-cancel-confirm-${order.id}`}
+                              onClick={() => void handleSubmitCancelHold(order.id)}
+                              className="inline-flex min-h-[28px] items-center gap-1 rounded border border-[#DC2626] bg-[#DC2626] px-2.5 py-0.5 font-semibold text-white transition-colors hover:bg-[#B91C1C] disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <Ban className="h-3 w-3" aria-hidden="true" />
+                              {cancelHoldSubmitting ? 'Cancelling...' : 'Confirm Cancel Hold'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cancelHoldSubmitting}
+                              onClick={() => setCancellingHoldOrderId(null)}
+                              className="rounded px-1.5 py-0.5 text-[#8B949E] hover:text-[#F0F6FC]"
+                            >
+                              Close
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -2777,14 +2914,16 @@ export function CalendarWorkspace({
                             custIdentity,
                             workspace.customerProfiles
                           );
-                          const custSummary = custProfile?.isFlagged
-                            ? computeCustomerSummary(
-                                custIdentity,
-                                [...workspace.orders, ...workspace.ignoredOrders],
-                                workspace.standingOrders,
-                                workspace.today
-                              )
-                            : null;
+                          const custSummary = computeCustomerSummary(
+                            custIdentity,
+                            [
+                              ...workspace.orders,
+                              ...workspace.ignoredOrders,
+                              ...(workspace.cancelledOrders ?? []),
+                            ],
+                            workspace.standingOrders,
+                            workspace.today
+                          );
                           return (
                             <>
                               <div className="flex items-start justify-between gap-2">
@@ -2813,23 +2952,44 @@ export function CalendarWorkspace({
                                   data-testid={`queue-customer-flag-summary-${order.id}`}
                                   className="mt-1 truncate text-[10px] text-[#FCA5A5]"
                                 >
-                                  {custSummary && custSummary.waitlistCount > 0 && (
+                                  {custSummary.waitlistCount > 0 && (
                                     <span className="font-mono tabular-nums">
                                       {custSummary.completedCount}/{custSummary.waitlistCount} completed
                                     </span>
                                   )}
+                                  {custSummary.cancelledCount > 0 && (
+                                    <span className="font-mono font-semibold text-[#F87171]">
+                                      {custSummary.waitlistCount > 0 ? ' · ' : ''}
+                                      {custSummary.cancelledCount} cancelled
+                                    </span>
+                                  )}
                                   {custProfile.flagReason && (
                                     <span>
-                                      {custSummary && custSummary.waitlistCount > 0 ? ' · ' : ''}
+                                      {custSummary.waitlistCount > 0 || custSummary.cancelledCount > 0
+                                        ? ' · '
+                                        : ''}
                                       {custProfile.flagReason}
                                     </span>
                                   )}
                                   {!custProfile.flagReason && custProfile.notes && (
                                     <span>
-                                      {custSummary && custSummary.waitlistCount > 0 ? ' · ' : ''}
+                                      {custSummary.waitlistCount > 0 || custSummary.cancelledCount > 0
+                                        ? ' · '
+                                        : ''}
                                       {custProfile.notes}
                                     </span>
                                   )}
+                                </div>
+                              )}
+                              {!custProfile?.isFlagged && custSummary.cancelledCount > 0 && (
+                                <div
+                                  data-testid={`queue-customer-cancel-summary-${order.id}`}
+                                  className="mt-1 truncate font-mono text-[10px] font-semibold tabular-nums text-[#F87171]"
+                                >
+                                  {custSummary.cancelledCount} cancelled
+                                  {custSummary.waitlistCount > 0
+                                    ? ` · ${custSummary.completedCount}/${custSummary.waitlistCount} completed`
+                                    : ''}
                                 </div>
                               )}
                             </>

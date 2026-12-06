@@ -11,7 +11,8 @@ import {
   resolveOrderHoldStatus,
   selectBestPreApprovalTemplate,
 } from '../shared/generators';
-import { selectPrimaryOdooSide } from '../shared/orderMatching';
+import { findMatchingCustomerProfile } from '../shared/customerProfiles';
+import { isStandingRecurringOrder, selectPrimaryOdooSide } from '../shared/orderMatching';
 import {
   computeNextBumpDate,
   findEarliestValidSlotDate,
@@ -82,7 +83,14 @@ export interface CreateAppOptions {
 }
 
 const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const VALID_STATUSES: OrderStatus[] = ['waitlist', 'slotted', 'pre_approved', 'confirmed', 'ignored'];
+const VALID_STATUSES: OrderStatus[] = [
+  'waitlist',
+  'slotted',
+  'pre_approved',
+  'confirmed',
+  'ignored',
+  'cancelled',
+];
 const VALID_CADENCES: StandingCadence[] = ['weekly', 'biweekly', 'monthly'];
 
 function parsePositiveId(raw: string): number | null {
@@ -120,7 +128,7 @@ const AVAILABILITY_MUTATION_ROUTES: Array<{ method: string; pattern: RegExp }> =
   { method: 'DELETE', pattern: /^\/orders\/\d+$/ },
   {
     method: 'POST',
-    pattern: /^\/orders\/\d+\/(slot|pre-approve|extend-hold|release-hold|bump|ignore|restore-ignored|reconcile|merge)$/,
+    pattern: /^\/orders\/\d+\/(slot|pre-approve|extend-hold|release-hold|cancel-hold|restore-cancelled|bump|ignore|restore-ignored|reconcile|merge)$/,
   },
   { method: 'POST', pattern: /^\/orders\/auto-slot$/ },
   { method: 'POST', pattern: /^\/standing-orders$/ },
@@ -274,8 +282,11 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     const channels = listPickupChannels(db);
     const entries = listDailySupplyEntries(db);
     const allOrders = listAllOrders(db);
-    const activeOrders = allOrders.filter((o) => o.status !== 'ignored');
+    const activeOrders = allOrders.filter(
+      (o) => o.status !== 'ignored' && o.status !== 'cancelled'
+    );
     const ignoredOrders = allOrders.filter((o) => o.status === 'ignored');
+    const cancelledOrders = allOrders.filter((o) => o.status === 'cancelled');
 
     const days = projectDailySupply({
       items,
@@ -337,6 +348,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       expiredHoldOrders,
       reconciliationOrders,
       ignoredOrders,
+      cancelledOrders,
       standingOrders: listStandingOrders(db),
       customerProfiles: listCustomerProfiles(db),
       checkpoints: listCheckpoints(db),
@@ -1028,18 +1040,47 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       }
     }
 
+    if (nextStatus === 'cancelled' && isStandingRecurringOrder(existing)) {
+      res.status(400).json({
+        error: 'Standing recurring order occurrences cannot be cancelled as a hold. Skip or edit the occurrence instead.',
+      });
+      return;
+    }
+
+    let nextCancelReason: string | null = existing.cancelReason ?? null;
+    if (body.cancelReason !== undefined) {
+      if (body.cancelReason === null || body.cancelReason === '') {
+        nextCancelReason = null;
+      } else if (typeof body.cancelReason === 'string') {
+        const trimmedReason = body.cancelReason.trim();
+        if (trimmedReason.length > 240) {
+          res.status(400).json({ error: 'Cancellation reason must be 240 characters or fewer' });
+          return;
+        }
+        nextCancelReason = trimmedReason || null;
+      } else {
+        res.status(400).json({ error: 'Cancellation reason must be text' });
+        return;
+      }
+    }
+
     // If modifying a materialized standing occurrence, record exception so re-materialization doesn't overwrite it
     captureCheckpoint(db, `Edit order (${existing.customerName})`);
 
     const nowIso = new Date().toISOString();
+    const isCancelledStatus = nextStatus === 'cancelled';
     const nextPreApprovedAt =
       nextStatus === 'pre_approved'
         ? existing.preApprovedAt ?? nowIso
-        : nextStatus === 'waitlist'
+        : nextStatus === 'waitlist' || isCancelledStatus
           ? null
           : existing.preApprovedAt;
-    if (nextStatus === 'waitlist') {
+    if (nextStatus === 'waitlist' || isCancelledStatus) {
       nextHoldUntil = null;
+    }
+    const nextCancelledAt = isCancelledStatus ? existing.cancelledAt ?? nowIso : null;
+    if (!isCancelledStatus) {
+      nextCancelReason = null;
     }
 
     const tx = db.transaction(() => {
@@ -1059,6 +1100,9 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
            pre_approved_at = ?,
            custom_hold_hours = ?,
            hold_until = ?,
+           cancelled_at = ?,
+           cancel_reason = ?,
+           odoo_missing_flagged = ?,
            odoo_updated_after_slot = ?,
            updated_at = ?
          WHERE id = ?`
@@ -1071,12 +1115,15 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
         nextStatus,
         nextTimingType,
         nextRequestedDate,
-        nextStatus === 'waitlist' ? null : nextSlottedDate,
-        nextLocked ? 1 : 0,
+        nextStatus === 'waitlist' || isCancelledStatus ? null : nextSlottedDate,
+        isCancelledStatus ? 0 : nextLocked ? 1 : 0,
         nextNotes,
         nextPreApprovedAt,
         nextCustomHoldHours,
         nextHoldUntil,
+        nextCancelledAt,
+        nextCancelReason,
+        isCancelledStatus ? 0 : existing.odooMissingFlagged ? 1 : 0,
         clearOdooUpdatedFlag,
         nowIso,
         id
@@ -1513,6 +1560,117 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     res.json(getOrderById(db, id));
   });
 
+  // Cancel Hold -> deliberately marks an order/hold as cancelled (distinct from ignored/dismissed noise),
+  // releases its inventory slot, optionally records a reason & flags the customer for future prioritization.
+  router.post('/orders/:id/cancel-hold', (req: Request, res: Response) => {
+    const id = parsePositiveId(String(req.params.id));
+    if (!id) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+    const db = dbManager.db;
+    const existing = getOrderById(db, id);
+    if (!existing) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    if (isStandingRecurringOrder(existing)) {
+      res.status(400).json({
+        error: 'Standing recurring order occurrences cannot be cancelled as a hold. Skip or edit the occurrence instead.',
+      });
+      return;
+    }
+
+    const rawReason = req.body?.reason;
+    let cleanReason: string | null = null;
+    if (rawReason !== undefined && rawReason !== null) {
+      if (typeof rawReason !== 'string') {
+        res.status(400).json({ error: 'Cancellation reason must be text' });
+        return;
+      }
+      const trimmed = rawReason.trim();
+      if (trimmed.length > 240) {
+        res.status(400).json({ error: 'Cancellation reason must be 240 characters or fewer' });
+        return;
+      }
+      cleanReason = trimmed || null;
+    }
+
+    const flagCustomer = req.body?.flagCustomer === true;
+
+    captureCheckpoint(db, `Cancel hold (${existing.customerName})`);
+
+    const nowIso = getNow().toISOString();
+    const tx = db.transaction(() => {
+      db.prepare(
+        `UPDATE orders
+         SET status = 'cancelled',
+             slotted_date = NULL,
+             pre_approved_at = NULL,
+             hold_until = NULL,
+             is_locked = 0,
+             odoo_missing_flagged = 0,
+             odoo_suggested_confirmed_json = NULL,
+             cancelled_at = ?,
+             cancel_reason = ?,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(nowIso, cleanReason, nowIso, id);
+
+      if (flagCustomer && existing.customerName.trim()) {
+        const existingProfiles = listCustomerProfiles(db);
+        const existingProfile = findMatchingCustomerProfile(
+          {
+            customerName: existing.customerName,
+            customerEmail: existing.customerEmail,
+            odooPartnerId: existing.odooPartnerId,
+          },
+          existingProfiles
+        );
+        upsertCustomerProfile(db, {
+          customerKey: existingProfile?.customerKey ?? null,
+          displayName: existingProfile?.displayName || existing.customerName,
+          email: existing.customerEmail ?? existingProfile?.normalizedEmail ?? null,
+          odooPartnerId: existing.odooPartnerId ?? existingProfile?.odooPartnerId ?? null,
+          isFlagged: true,
+          flagReason: existingProfile?.flagReason || cleanReason || 'Cancelled hold',
+          notes: existingProfile?.notes ?? '',
+        });
+      }
+    });
+    tx();
+
+    res.json(getOrderById(db, id));
+  });
+
+  // Restore a cancelled hold back to the unslotted Waitlist
+  router.post('/orders/:id/restore-cancelled', (req: Request, res: Response) => {
+    const id = parsePositiveId(String(req.params.id));
+    if (!id) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+    const db = dbManager.db;
+    const existing = getOrderById(db, id);
+    if (!existing) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    captureCheckpoint(db, `Restore cancelled order (${existing.customerName})`);
+
+    db.prepare(
+      `UPDATE orders
+       SET status = 'waitlist',
+           cancelled_at = NULL,
+           cancel_reason = NULL,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(new Date().toISOString(), id);
+
+    res.json(getOrderById(db, id));
+  });
+
   // Dismiss / Ignore Odoo quotation (or restore from Ignored)
   router.post('/orders/:id/ignore', (req: Request, res: Response) => {
     const id = parsePositiveId(String(req.params.id));
@@ -1669,6 +1827,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
 
     const statusRank: Record<OrderStatus, number> = {
       ignored: -1,
+      cancelled: -1,
       waitlist: 0,
       slotted: 1,
       pre_approved: 2,
@@ -1988,7 +2147,9 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
     const items = listTrackedItems(db);
     const channels = listPickupChannels(db);
     const entries = listDailySupplyEntries(db);
-    const allOrders = listAllOrders(db).filter((o) => o.status !== 'ignored');
+    const allOrders = listAllOrders(db).filter(
+      (o) => o.status !== 'ignored' && o.status !== 'cancelled'
+    );
 
     const asapQueue = allOrders
       .filter((o) => o.status === 'waitlist' && o.timingType === 'asap' && o.items.length > 0)

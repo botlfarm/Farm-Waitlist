@@ -73,7 +73,9 @@ export function buildSnippetForDatabase(params: {
   const items = listTrackedItems(db);
   const channels = listPickupChannels(db);
   const entries = listDailySupplyEntries(db);
-  const activeOrders = listAllOrders(db).filter((o) => o.status !== 'ignored');
+  const activeOrders = listAllOrders(db).filter(
+    (o) => o.status !== 'ignored' && o.status !== 'cancelled'
+  );
 
   const days = projectDailySupply({
     items,

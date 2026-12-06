@@ -1351,6 +1351,17 @@ describe('Shared Customer Profiles & Reliability Summary Unit Tests', () => {
         slottedDate: null,
         requestedDate: '2026-12-10',
       }),
+      makeOrder({
+        id: 7,
+        customerName: 'Alice Smith',
+        customerEmail: 'alice@example.com',
+        odooPartnerId: 88,
+        status: 'cancelled',
+        slottedDate: null,
+        createdAt: '2026-11-18T12:00:00.000Z',
+        cancelledAt: '2026-11-22T15:00:00.000Z',
+        cancelReason: 'Missed deadline',
+      }),
       // Standing recurring occurrence should NOT inflate waitlist counts
       makeOrder({
         id: 5,
@@ -1391,7 +1402,7 @@ describe('Shared Customer Profiles & Reliability Summary Unit Tests', () => {
       { customerName: 'Alice Smith', customerEmail: 'alice@example.com', odooPartnerId: 88 },
       orders
     );
-    expect(history.map((o) => o.id)).toEqual([5, 4, 3, 2, 1]);
+    expect(history.map((o) => o.id)).toEqual([5, 4, 3, 7, 2, 1]);
 
     const summary = computeCustomerSummary(
       { customerName: 'Alice Smith', customerEmail: 'alice@example.com', odooPartnerId: 88 },
@@ -1400,12 +1411,13 @@ describe('Shared Customer Profiles & Reliability Summary Unit Tests', () => {
       '2026-12-06'
     );
     expect(summary).toEqual({
-      waitlistCount: 4,
+      waitlistCount: 5,
       completedCount: 1,
       inProgressCount: 1,
-      notCompletedCount: 2,
+      notCompletedCount: 3,
+      cancelledCount: 1,
       standingOrderCount: 1,
-      completionRate: 25,
+      completionRate: 20,
     });
 
     const emptySummary = computeCustomerSummary(
@@ -1419,9 +1431,80 @@ describe('Shared Customer Profiles & Reliability Summary Unit Tests', () => {
       completedCount: 0,
       inProgressCount: 0,
       notCompletedCount: 0,
+      cancelledCount: 0,
       standingOrderCount: 0,
       completionRate: null,
     });
   });
+
+  it('excludes cancelled holds from supply projections, move previews, candidate slotting, and duplicate matching', () => {
+    const cancelledOrder = makeOrder({
+      id: 91,
+      customerName: 'Cancelled Carla',
+      customerEmail: 'carla@example.com',
+      odooPartnerId: 501,
+      status: 'cancelled',
+      slottedDate: '2026-11-24',
+      cancelledAt: '2026-11-23T18:00:00.000Z',
+      cancelReason: 'Changed mind',
+      items: [{ trackedItemId: 1, quantity: 8 }],
+    });
+    const activeOrder = makeOrder({
+      id: 92,
+      customerName: 'Cancelled Carla',
+      customerEmail: 'carla@example.com',
+      odooPartnerId: 501,
+      status: 'waitlist',
+      slottedDate: null,
+      items: [{ trackedItemId: 1, quantity: 2 }],
+    });
+
+    const daysWithCancelled = projectDailySupply({
+      items: [eggsItem],
+      entries: [],
+      orders: [cancelledOrder],
+      startDate: '2026-11-23',
+      endDate: '2026-11-25',
+      today: '2026-11-23',
+    });
+    const daysWithout = projectDailySupply({
+      items: [eggsItem],
+      entries: [],
+      orders: [],
+      startDate: '2026-11-23',
+      endDate: '2026-11-25',
+      today: '2026-11-23',
+    });
+    expect(daysWithCancelled[1].byItem[1].slottedQty).toBe(0);
+    expect(daysWithCancelled[1].byItem[1].sellableOpen).toBe(daysWithout[1].byItem[1].sellableOpen);
+
+    // Move preview and candidate slot evaluation also ignore cancelled orders
+    const previewDays = previewOrderMoveProjections(
+      daysWithCancelled,
+      [eggsItem],
+      activeOrder,
+      '2026-11-24'
+    );
+    expect(previewDays[1].byItem[1].slottedQty).toBe(2);
+
+    const candidates = evaluateCandidateSlotDates({
+      days: daysWithCancelled,
+      items: [eggsItem],
+      channels: [],
+      order: activeOrder,
+      draftItems: activeOrder.items,
+      draftPickupChannelId: null,
+      today: '2026-11-23',
+    });
+    expect(candidates.find((c) => c.date === '2026-11-24')?.items[0]?.currentOpen).toBe(
+      daysWithout[1].byItem[1].sellableOpen
+    );
+
+    // Duplicate & replacement scoring ignores cancelled holds
+    expect(scoreDuplicateOrder(activeOrder, cancelledOrder)).toBe(0);
+    expect(scoreDuplicateOrder(cancelledOrder, activeOrder)).toBe(0);
+    expect(findReplacementCandidates(activeOrder, [cancelledOrder])).toHaveLength(0);
+  });
 });
+
 

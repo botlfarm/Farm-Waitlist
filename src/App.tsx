@@ -124,6 +124,7 @@ export default function App() {
     selectedOrderId && workspace
       ? workspace.orders.find((o) => o.id === selectedOrderId) ??
         workspace.ignoredOrders.find((o) => o.id === selectedOrderId) ??
+        (workspace.cancelledOrders ?? []).find((o) => o.id === selectedOrderId) ??
         null
       : null;
 
@@ -372,6 +373,36 @@ export default function App() {
     }
   };
 
+  const handleCancelHold = async (
+    orderId: number,
+    payload?: { reason?: string | null; flagCustomer?: boolean }
+  ) => {
+    if (workspace?.backupPreviewStatus?.active) return;
+    try {
+      await api.cancelHoldOrder(orderId, payload);
+      await refreshWorkspace();
+      setSelectedOrderId((curr) => (curr === orderId ? null : curr));
+      showToast(
+        payload?.flagCustomer
+          ? 'Hold cancelled & customer flagged (Undo available)'
+          : 'Hold cancelled — inventory released & tracked on customer history (Undo available)'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to cancel hold', 'error');
+    }
+  };
+
+  const handleRestoreCancelled = async (orderId: number) => {
+    if (workspace?.backupPreviewStatus?.active) return;
+    try {
+      await api.restoreCancelledOrder(orderId);
+      await refreshWorkspace();
+      showToast('Cancelled order restored to Waitlist (Undo available)');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to restore cancelled order', 'error');
+    }
+  };
+
   const handleUndo = async () => {
     if (workspace?.backupPreviewStatus?.active) return;
     try {
@@ -591,6 +622,7 @@ export default function App() {
                 await refreshWorkspace();
                 showToast('Hold released — order returned to Waitlist');
               }}
+              onCancelHold={handleCancelHold}
               onRestoreIgnored={async (orderId) => {
                 await api.restoreIgnoredOrder(orderId);
                 await refreshWorkspace();
@@ -614,6 +646,7 @@ export default function App() {
               timezone={workspace.settings.timezone}
               orders={workspace.orders}
               ignoredOrders={workspace.ignoredOrders}
+              cancelledOrders={workspace.cancelledOrders}
               customerProfiles={workspace.customerProfiles}
               items={workspace.items}
               channels={workspace.channels}
@@ -765,6 +798,7 @@ export default function App() {
             order={selectedOrder}
             allOrders={workspace.orders}
             ignoredOrders={workspace.ignoredOrders}
+            cancelledOrders={workspace.cancelledOrders}
             standingOrders={workspace.standingOrders}
             customerProfiles={workspace.customerProfiles}
             items={workspace.items}
@@ -825,6 +859,8 @@ export default function App() {
               showToast('Hold released — order returned to Waitlist');
               setSelectedOrderId(null);
             }}
+            onCancelHold={handleCancelHold}
+            onRestoreCancelled={handleRestoreCancelled}
             onIgnore={async (orderId) => {
               await api.ignoreOrder(orderId);
               await refreshWorkspace();
@@ -945,7 +981,11 @@ export default function App() {
             initialDate={quickAddInitialDate}
             items={workspace.items}
             channels={workspace.channels}
-            allOrders={[...workspace.orders, ...workspace.ignoredOrders]}
+            allOrders={[
+              ...workspace.orders,
+              ...workspace.ignoredOrders,
+              ...(workspace.cancelledOrders ?? []),
+            ]}
             customerProfiles={workspace.customerProfiles}
             odooConfigured={workspace.odooStatus.configured}
             onClose={() => {
