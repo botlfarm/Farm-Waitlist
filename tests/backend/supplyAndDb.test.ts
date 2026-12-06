@@ -69,7 +69,7 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const mgr = new DatabaseManager(dbPath, backupDir);
     const res = await mgr.init('America/New_York');
 
-    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(res.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     expect(res.preMigrateBackup).toBeNull();
     expect(listTrackedItems(mgr.db)).toHaveLength(0);
     expect(listPickupChannels(mgr.db)).toHaveLength(0);
@@ -87,15 +87,15 @@ describe('SQLite Blank-Slate Init, Startup Migrations & Backup/Restore', () => {
     const extendedMigrations: Migration[] = [
       ...MIGRATIONS,
       {
-        version: 14,
+        version: 15,
         name: 'add_test_marker_table',
-        sql: 'CREATE TABLE IF NOT EXISTS migration_v14_test (id INTEGER PRIMARY KEY);',
+        sql: 'CREATE TABLE IF NOT EXISTS migration_v15_test (id INTEGER PRIMARY KEY);',
       },
     ];
 
     const mgr2 = new DatabaseManager(dbPath, backupDir, extendedMigrations);
     const res = await mgr2.init('America/New_York');
-    expect(res.appliedVersions).toEqual([14]);
+    expect(res.appliedVersions).toEqual([15]);
     expect(res.preMigrateBackup).toMatch(/^pre-migrate-.*\.db$/);
     expect(fs.existsSync(path.join(backupDir, res.preMigrateBackup!))).toBe(true);
     mgr2.close();
@@ -3512,4 +3512,234 @@ describe('Multi-Template Pre-Approval Engine, Safe HTML Links & Persistence', ()
       mgr.close();
     }
   });
+
+  it('persists customer notes & poor-performer flags via GET/PUT /api/customer-profiles, enriches /api/customers & /api/workspace, supports Undo, and blocks writes in backup preview', async () => {
+    const { createExpressApp } = await import('../../src/server/app');
+    const { dbPath, backupDir } = createTempPaths();
+    const mgr = new DatabaseManager(dbPath, backupDir);
+    await mgr.init('America/New_York');
+
+    const now = '2026-12-06T14:00:00.000Z';
+    const itemId = Number(
+      mgr.db
+        .prepare(
+          `INSERT INTO tracked_items (name, unit_label, is_active, supply_mode, default_daily_production, global_safety_buffer, include_in_public_snippet, sort_order, created_at, updated_at)
+           VALUES ('Standard Eggs', 'dozens', 1, 'continuous', 12, 2, 1, 0, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+
+    // Seed 3 waitlist/non-standing orders for Nora NoShow (1 confirmed, 1 ignored, 1 active waitlist)
+    // plus 1 standing occurrence (must NOT count toward waitlistCount)
+    const insertOrder = (
+      source: string,
+      status: string,
+      slottedDate: string | null,
+      partnerId: number | null,
+      email: string | null
+    ) => {
+      const id = Number(
+        mgr.db
+          .prepare(
+            `INSERT INTO orders (source, status, timing_type, slotted_date, customer_name, customer_email, odoo_partner_id, created_at, updated_at)
+             VALUES (?, ?, 'asap', ?, 'Nora NoShow', ?, ?, ?, ?)`
+          )
+          .run(source, status, slottedDate, email, partnerId, now, now).lastInsertRowid
+      );
+      mgr.db
+        .prepare('INSERT INTO order_items (order_id, tracked_item_id, quantity) VALUES (?, ?, 2)')
+        .run(id, itemId);
+      return id;
+    };
+
+    insertOrder('odoo', 'confirmed', '2026-11-20', 501, 'nora@example.com');
+    insertOrder('odoo', 'ignored', null, 501, 'nora@example.com');
+    insertOrder('manual', 'waitlist', null, null, 'nora@example.com');
+    insertOrder('standing', 'slotted', '2026-12-12', null, null);
+
+    const app = createExpressApp({
+      dbManager: mgr,
+      config: {
+        port: 0,
+        dbPath,
+        backupDir,
+        haOptionsPath: '',
+        timezone: 'America/New_York',
+        odoo: { url: '', db: '', apiKey: '', source: 'none' },
+      },
+      getNow: () => new Date(now),
+    });
+    const server = app.listen(0);
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      // 1. Validation rejects missing name and over-length flagReason/notes
+      const missingNameRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: '   ', isFlagged: true }),
+      });
+      expect(missingNameRes.status).toBe(400);
+
+      const longReasonRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Nora NoShow',
+          isFlagged: true,
+          flagReason: 'x'.repeat(241),
+        }),
+      });
+      expect(longReasonRes.status).toBe(400);
+
+      const longNotesRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Nora NoShow',
+          notes: 'n'.repeat(5001),
+        }),
+      });
+      expect(longNotesRes.status).toBe(400);
+
+      // 2. Save a flagged profile with reason & notes
+      const saveRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Nora NoShow',
+          email: 'nora@example.com',
+          odooPartnerId: 501,
+          isFlagged: true,
+          flagReason: 'Repeated no-show after pre-approval',
+          notes: 'Never finalized checkout on Nov 25 and arrived 2 hours late on Nov 20.',
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+      const saved = (await saveRes.json()) as {
+        profile: {
+          customerKey: string;
+          isFlagged: boolean;
+          flagReason: string | null;
+          notes: string;
+          odooPartnerId: number | null;
+        };
+      };
+      expect(saved.profile.customerKey).toBe('odoo:501');
+      expect(saved.profile.isFlagged).toBe(true);
+      expect(saved.profile.flagReason).toBe('Repeated no-show after pre-approval');
+      expect(saved.profile.notes).toContain('Never finalized checkout');
+
+      // 3. Updating from a manual order (no odooPartnerId, matched by email/name) updates existing row without duplicating
+      const mergeUpdateRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'Nora NoShow',
+          email: 'NORA@example.com',
+          isFlagged: true,
+          flagReason: 'Require prepayment',
+          notes: 'Updated note: ask for confirmation before holding.',
+        }),
+      });
+      expect(mergeUpdateRes.status).toBe(200);
+      const listRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`);
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as {
+        profiles: Array<{ customerKey: string; odooPartnerId: number | null; flagReason: string | null }>;
+      };
+      expect(listBody.profiles).toHaveLength(1);
+      expect(listBody.profiles[0].customerKey).toBe('odoo:501');
+      expect(listBody.profiles[0].odooPartnerId).toBe(501);
+      expect(listBody.profiles[0].flagReason).toBe('Require prepayment');
+
+      // 4. GET /api/workspace hydrates customerProfiles & GET /api/customers enriches flags + waitlist/completed counts
+      const wsRes = await fetch(`http://127.0.0.1:${port}/api/workspace`);
+      const ws = (await wsRes.json()) as {
+        customerProfiles: Array<{ customerKey: string; isFlagged: boolean }>;
+      };
+      expect(ws.customerProfiles).toHaveLength(1);
+      expect(ws.customerProfiles[0].isFlagged).toBe(true);
+
+      const dirRes = await fetch(`http://127.0.0.1:${port}/api/customers?q=Nora`);
+      expect(dirRes.status).toBe(200);
+      const dirBody = (await dirRes.json()) as {
+        customers: Array<{
+          name: string;
+          isFlagged?: boolean;
+          flagReason?: string | null;
+          notes?: string;
+          waitlistCount?: number;
+          completedCount?: number;
+        }>;
+      };
+      expect(dirBody.customers).toHaveLength(1);
+      expect(dirBody.customers[0]).toMatchObject({
+        name: 'Nora NoShow',
+        isFlagged: true,
+        flagReason: 'Require prepayment',
+        waitlistCount: 3,
+        completedCount: 1,
+      });
+
+      // 5. Clearing flag + reason + notes deletes the empty row, and Undo restores it cleanly!
+      const clearRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerKey: 'odoo:501',
+          displayName: 'Nora NoShow',
+          email: 'nora@example.com',
+          odooPartnerId: 501,
+          isFlagged: false,
+          flagReason: null,
+          notes: '',
+        }),
+      });
+      expect(clearRes.status).toBe(200);
+      const cleared = (await clearRes.json()) as {
+        profile: { isFlagged: boolean; flagReason: string | null; notes: string };
+      };
+      expect(cleared.profile.isFlagged).toBe(false);
+      expect(cleared.profile.flagReason).toBeNull();
+      expect(cleared.profile.notes).toBe('');
+      const afterClear = (await (await fetch(`http://127.0.0.1:${port}/api/customer-profiles`)).json()) as {
+        profiles: unknown[];
+      };
+      expect(afterClear.profiles).toHaveLength(0);
+
+      const undoRes = await fetch(`http://127.0.0.1:${port}/api/checkpoints/undo`, {
+        method: 'POST',
+      });
+      expect(undoRes.status).toBe(200);
+      const afterUndo = (await (await fetch(`http://127.0.0.1:${port}/api/customer-profiles`)).json()) as {
+        profiles: Array<{ isFlagged: boolean; flagReason: string | null }>;
+      };
+      expect(afterUndo.profiles).toHaveLength(1);
+      expect(afterUndo.profiles[0].isFlagged).toBe(true);
+      expect(afterUndo.profiles[0].flagReason).toBe('Require prepayment');
+
+      // 6. Read-only backup preview blocks PUT /api/customer-profiles with 409
+      const snap = await mgr.createBackup('manual');
+      await fetch(`http://127.0.0.1:${port}/api/backups/preview/enter`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: snap.filename }),
+      });
+      const blockedRes = await fetch(`http://127.0.0.1:${port}/api/customer-profiles`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Nora NoShow', isFlagged: false, notes: 'blocked' }),
+      });
+      expect(blockedRes.status).toBe(409);
+      const blockedBody = (await blockedRes.json()) as { readOnlyPreview?: boolean };
+      expect(blockedBody.readOnlyPreview).toBe(true);
+      await fetch(`http://127.0.0.1:${port}/api/backups/preview/exit`, { method: 'POST' });
+    } finally {
+      server.close();
+      mgr.close();
+    }
+  });
 });
+

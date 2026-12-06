@@ -17,6 +17,7 @@ import {
   PanelRightOpen,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings,
   Sparkles,
   X,
@@ -30,8 +31,13 @@ import {
   useState,
   type DragEvent,
 } from 'react';
+import {
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+} from '../shared/customerProfiles';
 import { formatQty, resolveOrderHoldStatus } from '../shared/generators';
 import { findReplacementCandidates, resolveMergeDateOptions } from '../shared/orderMatching';
+import { CustomerFlagBadge } from './CustomerFlagBadge';
 import {
   channelHasScheduleRestriction,
   computeNextBumpDate,
@@ -186,6 +192,7 @@ export function CalendarWorkspace({
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
   const [showIgnored, setShowIgnored] = useState(false);
+  const [waitlistSearch, setWaitlistSearch] = useState('');
   const [showCheckpoints, setShowCheckpoints] = useState(false);
   const [expandedMobilePastWeeks, setExpandedMobilePastWeeks] = useState<Record<string, boolean>>(
     {}
@@ -287,6 +294,63 @@ export function CalendarWorkspace({
       return compareWaitlistOrders(a, b, workspace.settings.timezone);
     });
   }, [baseUnslottedOrders, dragPreviewQueueIds]);
+
+  const normalizedWaitlistSearch = waitlistSearch.trim().toLowerCase();
+  const isWaitlistSearchActive = normalizedWaitlistSearch.length > 0;
+
+  const matchesWaitlistSearch = useCallback(
+    (order: OrderRecord): boolean => {
+      if (!normalizedWaitlistSearch) return true;
+      const ch = order.pickupChannelId ? channelsById.get(order.pickupChannelId) : null;
+      const itemNames = order.items
+        .map((line) => itemsById.get(line.trackedItemId)?.name ?? '')
+        .join(' ');
+      const custProfile = findMatchingCustomerProfile(
+        {
+          customerName: order.customerName,
+          customerEmail: order.customerEmail,
+          odooPartnerId: order.odooPartnerId,
+        },
+        workspace.customerProfiles
+      );
+      const haystack = [
+        order.customerName,
+        order.customerEmail ?? '',
+        order.customerPhone ?? '',
+        order.odooQuotationName ?? '',
+        ...(order.mergedOdooNames ?? []),
+        ch?.name ?? '',
+        order.freeTextPickup ?? '',
+        itemNames,
+        order.notes ?? '',
+        order.requestedDate ?? '',
+        custProfile?.flagReason ?? '',
+        custProfile?.notes ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedWaitlistSearch);
+    },
+    [normalizedWaitlistSearch, channelsById, itemsById, workspace.customerProfiles]
+  );
+
+  const unslottedRankById = useMemo(
+    () => new Map(unslottedOrders.map((o, idx) => [o.id, idx + 1])),
+    [unslottedOrders]
+  );
+
+  const filteredUnslottedOrders = useMemo(
+    () => (isWaitlistSearchActive ? unslottedOrders.filter(matchesWaitlistSearch) : unslottedOrders),
+    [isWaitlistSearchActive, unslottedOrders, matchesWaitlistSearch]
+  );
+
+  const filteredIgnoredOrders = useMemo(
+    () =>
+      isWaitlistSearchActive
+        ? workspace.ignoredOrders.filter(matchesWaitlistSearch)
+        : workspace.ignoredOrders,
+    [isWaitlistSearchActive, workspace.ignoredOrders, matchesWaitlistSearch]
+  );
 
   const snapshotQueueCardPositions = useCallback(() => {
     const container = queueScrollRef.current;
@@ -685,6 +749,9 @@ export function CalendarWorkspace({
     if (dragOverDate !== null) {
       setDragOverDate(null);
     }
+    if (isWaitlistSearchActive) {
+      return;
+    }
     if (draggingQueueOrderId === null || draggingQueueOrderId === targetOrderId) {
       return;
     }
@@ -740,7 +807,13 @@ export function CalendarWorkspace({
     stopDragAutoScroll();
     clearPendingDragLeave();
     lastQueueSwapRef.current = null;
-    if (readOnly) return;
+    if (readOnly || isWaitlistSearchActive) {
+      setDraggingOrderId(null);
+      setDraggingQueueOrderId(null);
+      setDragPreviewQueueIds(null);
+      setDragOverDate(null);
+      return;
+    }
     const rawId = e.dataTransfer?.getData('text/plain');
     const draggedId =
       draggingQueueOrderId ?? (rawId && Number.isInteger(Number(rawId)) ? Number(rawId) : null);
@@ -1248,6 +1321,17 @@ export function CalendarWorkspace({
                           >
                             {order.customerName}
                           </button>
+                          <CustomerFlagBadge
+                            profile={findMatchingCustomerProfile(
+                              {
+                                customerName: order.customerName,
+                                customerEmail: order.customerEmail,
+                                odooPartnerId: order.odooPartnerId,
+                              },
+                              workspace.customerProfiles
+                            )}
+                            testId={`customer-flag-overdue-${order.id}`}
+                          />
                           {compactItems && (
                             <span className="font-mono text-[11px] tabular-nums text-[#C9D1D9]">
                               {compactItems}
@@ -1471,6 +1555,17 @@ export function CalendarWorkspace({
                       >
                         {order.customerName}
                       </button>
+                      <CustomerFlagBadge
+                        profile={findMatchingCustomerProfile(
+                          {
+                            customerName: order.customerName,
+                            customerEmail: order.customerEmail,
+                            odooPartnerId: order.odooPartnerId,
+                          },
+                          workspace.customerProfiles
+                        )}
+                        testId={`customer-flag-reconcile-${order.id}`}
+                      />
                       {order.odooQuotationName && (
                         <span className="font-mono text-[11px] text-[#8B949E]">
                           {order.odooQuotationName}
@@ -2223,9 +2318,23 @@ export function CalendarWorkspace({
                                   }`}
                                 >
                                   <div className="flex items-center justify-between gap-1">
-                                    <span className="truncate text-xs font-semibold text-[#F0F6FC]">
-                                      {order.customerName}
-                                    </span>
+                                    <div className="flex min-w-0 items-center gap-1">
+                                      <span className="truncate text-xs font-semibold text-[#F0F6FC]">
+                                        {order.customerName}
+                                      </span>
+                                      <CustomerFlagBadge
+                                        compact
+                                        profile={findMatchingCustomerProfile(
+                                          {
+                                            customerName: order.customerName,
+                                            customerEmail: order.customerEmail,
+                                            odooPartnerId: order.odooPartnerId,
+                                          },
+                                          workspace.customerProfiles
+                                        )}
+                                        testId={`customer-flag-chip-${order.id}`}
+                                      />
+                                    </div>
                                     {order.isLocked && (
                                       <Lock
                                         className="h-3 w-3 shrink-0 text-[#8B949E]"
@@ -2358,29 +2467,83 @@ export function CalendarWorkspace({
                     </button>
                   </div>
                 </div>
-                {!showIgnored && unslottedOrders.length > 1 && (
-                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="text-[#8B949E]">
-                      {hasCustomWaitlistOrder
-                        ? 'Custom priority order'
-                        : 'Sorted by arrival date (oldest first)'}
-                    </span>
-                    {hasCustomWaitlistOrder && onResetWaitlistOrder && (
+                <div className="mt-2.5">
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8B949E]"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      value={waitlistSearch}
+                      onChange={(e) => setWaitlistSearch(e.target.value)}
+                      data-testid="waitlist-search-input"
+                      aria-label="Search unslotted waitlist"
+                      placeholder={
+                        showIgnored
+                          ? 'Search ignored orders...'
+                          : 'Search name, item, channel, ref...'
+                      }
+                      className="w-full rounded-md border border-[#283340] bg-[#0F1419] py-1.5 pl-8 pr-8 text-xs text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    {waitlistSearch && (
                       <button
                         type="button"
-                        disabled={readOnly}
-                        data-testid="reset-waitlist-order-btn"
-                        onClick={() => {
-                          snapshotQueueCardPositions();
-                          setOptimisticQueueIds(null);
-                          void onResetWaitlistOrder();
-                        }}
-                        className="font-medium text-[#38BDF8] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                        data-testid="waitlist-search-clear-btn"
+                        aria-label="Clear waitlist search"
+                        onClick={() => setWaitlistSearch('')}
+                        className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-[#8B949E] hover:bg-[#1E2730] hover:text-[#F0F6FC]"
                       >
-                        Reset to Arrival
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     )}
                   </div>
+                </div>
+                {isWaitlistSearchActive ? (
+                  <div
+                    data-testid="waitlist-search-count"
+                    className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-[#8B949E]"
+                  >
+                    <span>
+                      Showing{' '}
+                      {showIgnored
+                        ? `${filteredIgnoredOrders.length} of ${workspace.ignoredOrders.length}`
+                        : `${filteredUnslottedOrders.length} of ${unslottedOrders.length}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setWaitlistSearch('')}
+                      className="font-medium text-[#38BDF8] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  !showIgnored &&
+                  unslottedOrders.length > 1 && (
+                    <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-[#8B949E]">
+                        {hasCustomWaitlistOrder
+                          ? 'Custom priority order'
+                          : 'Sorted by arrival date (oldest first)'}
+                      </span>
+                      {hasCustomWaitlistOrder && onResetWaitlistOrder && (
+                        <button
+                          type="button"
+                          disabled={readOnly}
+                          data-testid="reset-waitlist-order-btn"
+                          onClick={() => {
+                            snapshotQueueCardPositions();
+                            setOptimisticQueueIds(null);
+                            void onResetWaitlistOrder();
+                          }}
+                          className="font-medium text-[#38BDF8] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Reset to Arrival
+                        </button>
+                      )}
+                    </div>
+                  )
                 )}
               </div>
 
@@ -2410,8 +2573,23 @@ export function CalendarWorkspace({
                     <p className="py-8 text-center text-xs text-[#8B949E]">
                       No ignored Odoo quotations.
                     </p>
+                  ) : filteredIgnoredOrders.length === 0 ? (
+                    <div
+                      data-testid="waitlist-search-empty"
+                      className="py-8 text-center text-xs text-[#8B949E]"
+                    >
+                      <p>No ignored orders match &ldquo;{waitlistSearch.trim()}&rdquo;.</p>
+                      <button
+                        type="button"
+                        data-testid="waitlist-search-empty-clear-btn"
+                        onClick={() => setWaitlistSearch('')}
+                        className="mt-2 font-medium text-[#38BDF8] hover:underline"
+                      >
+                        Clear search
+                      </button>
+                    </div>
                   ) : (
-                    workspace.ignoredOrders.map((order) => (
+                    filteredIgnoredOrders.map((order) => (
                       <div
                         key={order.id}
                         data-testid={`ignored-order-${order.id}`}
@@ -2446,8 +2624,24 @@ export function CalendarWorkspace({
                   >
                     Waitlist queue is clear. Use Quick Add Order or Pull from Odoo to pull new requests.
                   </p>
+                ) : filteredUnslottedOrders.length === 0 ? (
+                  <div
+                    data-testid="waitlist-search-empty"
+                    className="py-10 text-center text-xs text-[#8B949E]"
+                  >
+                    <p>No waitlist orders match &ldquo;{waitlistSearch.trim()}&rdquo;.</p>
+                    <button
+                      type="button"
+                      data-testid="waitlist-search-empty-clear-btn"
+                      onClick={() => setWaitlistSearch('')}
+                      className="mt-2 font-medium text-[#38BDF8] hover:underline"
+                    >
+                      Clear search
+                    </button>
+                  </div>
                 ) : (
-                  unslottedOrders.map((order, idx) => {
+                  filteredUnslottedOrders.map((order, idx) => {
+                    const queueRank = unslottedRankById.get(order.id) ?? idx + 1;
                     const ch = order.pickupChannelId
                       ? channelsById.get(order.pickupChannelId)
                       : null;
@@ -2511,11 +2705,12 @@ export function CalendarWorkspace({
                               aria-hidden="true"
                             />
                             <span
+                              data-testid={`queue-rank-${order.id}`}
                               className={`font-mono text-[10px] font-semibold tabular-nums ${
                                 isDraggingThis ? 'text-[#38BDF8]' : 'text-[#8B949E]'
                               }`}
                             >
-                              #{idx + 1}
+                              #{queueRank}
                             </span>
                             <span
                               data-testid={`queue-arrived-${order.id}`}
@@ -2535,7 +2730,7 @@ export function CalendarWorkspace({
                             </span>
                           </div>
 
-                          {unslottedOrders.length > 1 && (
+                          {!isWaitlistSearchActive && unslottedOrders.length > 1 && (
                             <div
                               className="flex shrink-0 items-center gap-0.5"
                               onClick={(e) => e.stopPropagation()}
@@ -2572,20 +2767,74 @@ export function CalendarWorkspace({
                           )}
                         </div>
 
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="truncate text-xs font-semibold text-[#F0F6FC]">
-                            {order.customerName}
-                          </span>
-                          <span className="shrink-0 text-[10px] font-medium text-[#8B949E]">
-                            {order.status === 'confirmed' ? (
-                              <span className="font-semibold text-[#4ADE80]">
-                                Confirmed · Needs Date
-                              </span>
-                            ) : !order.requestedDate ? (
-                              'ASAP'
-                            ) : null}
-                          </span>
-                        </div>
+                        {(() => {
+                          const custIdentity = {
+                            customerName: order.customerName,
+                            customerEmail: order.customerEmail,
+                            odooPartnerId: order.odooPartnerId,
+                          };
+                          const custProfile = findMatchingCustomerProfile(
+                            custIdentity,
+                            workspace.customerProfiles
+                          );
+                          const custSummary = custProfile?.isFlagged
+                            ? computeCustomerSummary(
+                                custIdentity,
+                                [...workspace.orders, ...workspace.ignoredOrders],
+                                workspace.standingOrders,
+                                workspace.today
+                              )
+                            : null;
+                          return (
+                            <>
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="truncate text-xs font-semibold text-[#F0F6FC]">
+                                    {order.customerName}
+                                  </span>
+                                  <CustomerFlagBadge
+                                    profile={custProfile}
+                                    summary={custSummary}
+                                    testId={`customer-flag-queue-${order.id}`}
+                                  />
+                                </div>
+                                <span className="shrink-0 text-[10px] font-medium text-[#8B949E]">
+                                  {order.status === 'confirmed' ? (
+                                    <span className="font-semibold text-[#4ADE80]">
+                                      Confirmed · Needs Date
+                                    </span>
+                                  ) : !order.requestedDate ? (
+                                    'ASAP'
+                                  ) : null}
+                                </span>
+                              </div>
+                              {custProfile?.isFlagged && (
+                                <div
+                                  data-testid={`queue-customer-flag-summary-${order.id}`}
+                                  className="mt-1 truncate text-[10px] text-[#FCA5A5]"
+                                >
+                                  {custSummary && custSummary.waitlistCount > 0 && (
+                                    <span className="font-mono tabular-nums">
+                                      {custSummary.completedCount}/{custSummary.waitlistCount} completed
+                                    </span>
+                                  )}
+                                  {custProfile.flagReason && (
+                                    <span>
+                                      {custSummary && custSummary.waitlistCount > 0 ? ' · ' : ''}
+                                      {custProfile.flagReason}
+                                    </span>
+                                  )}
+                                  {!custProfile.flagReason && custProfile.notes && (
+                                    <span>
+                                      {custSummary && custSummary.waitlistCount > 0 ? ' · ' : ''}
+                                      {custProfile.notes}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
 
                         {order.requestedDate && (
                           <div

@@ -429,6 +429,28 @@ export const MIGRATIONS: Migration[] = [
         ON standing_order_revisions(standing_order_id, effective_date);
     `,
   },
+  {
+    version: 14,
+    name: 'add_customer_profiles',
+    sql: `
+      CREATE TABLE IF NOT EXISTS customer_profiles (
+        customer_key TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        normalized_email TEXT,
+        odoo_partner_id INTEGER,
+        is_flagged INTEGER NOT NULL DEFAULT 0,
+        flag_reason TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_customer_profiles_name ON customer_profiles(normalized_name);
+      CREATE INDEX IF NOT EXISTS idx_customer_profiles_email ON customer_profiles(normalized_email);
+      CREATE INDEX IF NOT EXISTS idx_customer_profiles_partner ON customer_profiles(odoo_partner_id);
+      CREATE INDEX IF NOT EXISTS idx_customer_profiles_flagged ON customer_profiles(is_flagged);
+    `,
+  },
 ];
 
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');

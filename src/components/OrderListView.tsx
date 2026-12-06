@@ -1,6 +1,10 @@
-import { Check, ChevronDown, Copy, Lock, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Copy, Flag, Lock, Search, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextToClipboard } from '../lib/api';
+import {
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+} from '../shared/customerProfiles';
 import {
   DEFAULT_TIMEZONE,
   addDays,
@@ -10,7 +14,14 @@ import {
   getMondayOfWeek,
   getOrderArrivalInfo,
 } from '../shared/timezone';
-import type { OrderRecord, OrderStatus, PickupChannel, TrackedItem } from '../shared/types';
+import type {
+  CustomerProfile,
+  OrderRecord,
+  OrderStatus,
+  PickupChannel,
+  TrackedItem,
+} from '../shared/types';
+import { CustomerFlagBadge } from './CustomerFlagBadge';
 
 type DateScope = 'upcoming' | 'week' | 'all' | 'unslotted';
 type FilterableOrderStatus = Exclude<OrderStatus, 'ignored'>;
@@ -19,6 +30,8 @@ interface OrderListViewProps {
   today: string;
   timezone?: string;
   orders: OrderRecord[];
+  ignoredOrders?: OrderRecord[];
+  customerProfiles?: CustomerProfile[];
   items: TrackedItem[];
   channels: PickupChannel[];
   onSelectOrder: (order: OrderRecord) => void;
@@ -215,6 +228,8 @@ export function OrderListView({
   today,
   timezone = DEFAULT_TIMEZONE,
   orders,
+  ignoredOrders = [],
+  customerProfiles = [],
   items,
   channels,
   onSelectOrder,
@@ -223,9 +238,20 @@ export function OrderListView({
   const [scope, setScope] = useState<DateScope>('upcoming');
   const [selectedStatuses, setSelectedStatuses] = useState<FilterableOrderStatus[]>([]);
   const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [openFilterMenu, setOpenFilterMenu] = useState<'status' | 'channel' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [copied, setCopied] = useState(false);
+
+  const allOrdersForSummary = useMemo(
+    () => [...orders, ...ignoredOrders],
+    [orders, ignoredOrders]
+  );
+
+  const hasFlaggedProfiles = useMemo(
+    () => customerProfiles.some((p) => p.isFlagged),
+    [customerProfiles]
+  );
 
   const activeItems = useMemo(() => items.filter((i) => i.isActive), [items]);
   const itemById = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
@@ -277,6 +303,18 @@ export function OrderListView({
         if (!selectedChannels.includes(channelKey)) {
           return false;
         }
+      }
+
+      if (flaggedOnly) {
+        const prof = findMatchingCustomerProfile(
+          {
+            customerName: order.customerName,
+            customerEmail: order.customerEmail,
+            odooPartnerId: order.odooPartnerId,
+          },
+          customerProfiles
+        );
+        if (!prof?.isFlagged) return false;
       }
 
       if (scope === 'upcoming') {
@@ -332,6 +370,8 @@ export function OrderListView({
     orders,
     selectedStatuses,
     selectedChannels,
+    flaggedOnly,
+    customerProfiles,
     scope,
     today,
     timezone,
@@ -545,11 +585,33 @@ export function OrderListView({
               onToggleValue={toggleChannelFilter}
               onClear={() => setSelectedChannels([])}
             />
+
+            {(hasFlaggedProfiles || flaggedOnly) && (
+              <button
+                type="button"
+                data-testid="order-list-flagged-filter"
+                aria-pressed={flaggedOnly}
+                onClick={() => setFlaggedOnly((prev) => !prev)}
+                className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  flaggedOnly
+                    ? 'border-[#DC2626]/70 bg-[#DC2626]/20 text-[#FCA5A5]'
+                    : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9] hover:border-[#DC2626]/60 hover:text-[#FCA5A5]'
+                }`}
+              >
+                <Flag
+                  className={`h-3.5 w-3.5 ${
+                    flaggedOnly ? 'fill-[#DC2626]/50 text-[#F87171]' : 'text-[#F87171]'
+                  }`}
+                  aria-hidden="true"
+                />
+                Flagged
+              </button>
+            )}
           </div>
         </div>
 
         {/* Active Multi-Select Filter Chips */}
-        {(selectedStatuses.length > 0 || selectedChannels.length > 0) && (
+        {(selectedStatuses.length > 0 || selectedChannels.length > 0 || flaggedOnly) && (
           <div
             data-testid="order-list-active-filters"
             className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[#283340]/60 pt-2.5 text-[11px]"
@@ -585,12 +647,25 @@ export function OrderListView({
                 </button>
               );
             })}
+            {flaggedOnly && (
+              <button
+                type="button"
+                data-testid="order-list-active-flagged"
+                onClick={() => setFlaggedOnly(false)}
+                className="inline-flex items-center gap-1 rounded border border-[#DC2626]/60 bg-[#DC2626]/15 px-2 py-0.5 font-medium text-[#FCA5A5] hover:border-[#DC2626]"
+                title="Remove Flagged filter"
+              >
+                <span>Flagged Customers</span>
+                <X className="h-3 w-3 text-[#F87171]" aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               data-testid="order-list-clear-filters-btn"
               onClick={() => {
                 setSelectedStatuses([]);
                 setSelectedChannels([]);
+                setFlaggedOnly(false);
               }}
               className="ml-1 text-[11px] font-medium text-[#8B949E] hover:text-[#38BDF8]"
             >
@@ -723,30 +798,61 @@ export function OrderListView({
                       </td>
 
                       <td className="px-4 py-3 align-middle">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-semibold text-[#F0F6FC]">{order.customerName}</span>
-                          {order.isLocked && (
-                            <Lock
-                              className="h-3 w-3 shrink-0 text-[#8B949E]"
-                              aria-label="Locked order"
-                            />
-                          )}
-                        </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#8B949E]">
-                          {order.odooQuotationName && (
-                            <span className="font-mono text-[10px] text-[#8B949E]">
-                              {order.odooQuotationName}
-                            </span>
-                          )}
-                          {order.source === 'standing' && (
-                            <span className="text-[10px] text-[#38BDF8]">Standing</span>
-                          )}
-                          {order.notes && (
-                            <span className="max-w-[240px] truncate text-[#6E7681]">
-                              {order.notes}
-                            </span>
-                          )}
-                        </div>
+                        {(() => {
+                          const custIdentity = {
+                            customerName: order.customerName,
+                            customerEmail: order.customerEmail,
+                            odooPartnerId: order.odooPartnerId,
+                          };
+                          const custProfile = findMatchingCustomerProfile(
+                            custIdentity,
+                            customerProfiles
+                          );
+                          const custSummary =
+                            custProfile?.isFlagged || custProfile?.notes
+                              ? computeCustomerSummary(custIdentity, allOrdersForSummary, [], today)
+                              : null;
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-[#F0F6FC]">
+                                  {order.customerName}
+                                </span>
+                                <CustomerFlagBadge
+                                  profile={custProfile}
+                                  summary={custSummary}
+                                  testId={`customer-flag-list-${order.id}`}
+                                />
+                                {order.isLocked && (
+                                  <Lock
+                                    className="h-3 w-3 shrink-0 text-[#8B949E]"
+                                    aria-label="Locked order"
+                                  />
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#8B949E]">
+                                {order.odooQuotationName && (
+                                  <span className="font-mono text-[10px] text-[#8B949E]">
+                                    {order.odooQuotationName}
+                                  </span>
+                                )}
+                                {order.source === 'standing' && (
+                                  <span className="text-[10px] text-[#38BDF8]">Standing</span>
+                                )}
+                                {custSummary && custSummary.waitlistCount > 0 && (
+                                  <span className="font-mono text-[10px] tabular-nums text-[#9BA3AE]">
+                                    {custSummary.completedCount}/{custSummary.waitlistCount} completed
+                                  </span>
+                                )}
+                                {order.notes && (
+                                  <span className="max-w-[240px] truncate text-[#6E7681]">
+                                    {order.notes}
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
                       </td>
 
                       <td className="px-4 py-3 whitespace-nowrap align-middle text-[#C9D1D9]">
@@ -862,9 +968,22 @@ export function OrderListView({
                           Requested Pickup: {formatShortCalendarDate(order.requestedDate)}
                         </p>
                       )}
-                      <p className="mt-1 text-sm font-semibold text-[#F0F6FC]">
-                        {order.customerName}
-                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <p className="text-sm font-semibold text-[#F0F6FC]">
+                          {order.customerName}
+                        </p>
+                        <CustomerFlagBadge
+                          profile={findMatchingCustomerProfile(
+                            {
+                              customerName: order.customerName,
+                              customerEmail: order.customerEmail,
+                              odooPartnerId: order.odooPartnerId,
+                            },
+                            customerProfiles
+                          )}
+                          testId={`customer-flag-mobile-list-${order.id}`}
+                        />
+                      </div>
                       {(channel || order.freeTextPickup) && (
                         <p className="text-[11px] text-[#8B949E]">
                           {channel?.name ?? order.freeTextPickup}

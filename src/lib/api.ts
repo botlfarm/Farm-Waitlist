@@ -8,6 +8,7 @@ import type {
   BackupInfo,
   BackupPreviewStatus,
   CheckpointSummary,
+  CustomerProfile,
   CustomerSuggestion,
   GithubPublishStatus,
   OdooConnectionStatus,
@@ -523,6 +524,23 @@ export const api = {
       syncedCount: number;
       odooCustomersCount: number;
     }>('./api/odoo/customers/sync', { method: 'POST' }),
+
+  listCustomerProfiles: () =>
+    requestJson<{ profiles: CustomerProfile[] }>('./api/customer-profiles'),
+
+  saveCustomerProfile: (payload: {
+    customerKey?: string | null;
+    displayName: string;
+    email?: string | null;
+    odooPartnerId?: number | null;
+    isFlagged: boolean;
+    flagReason?: string | null;
+    notes: string;
+  }) =>
+    requestJson<{ profile: CustomerProfile }>('./api/customer-profiles', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   // Public Availability Snippet & GitHub Pages Live Sync
   getSnippet: (weeks?: number) =>

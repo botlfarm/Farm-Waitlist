@@ -2,6 +2,18 @@
 
 All notable changes to Farm Waitlist are documented in this file by timestamp.
 
+## 2026-12-06 05:35
+
+### Added
+
+- **Unslotted Waitlist Search**: added a live search bar inside the **Unslotted Waitlist** sidebar (filtering both active waitlist orders and ignored Odoo quotations by customer name, email/phone, Odoo quotation reference, tracked item, pickup channel, requested date, or notes) with match count, one-click clear, preserved priority queue ranks, and full drag-onto-calendar slotting while filtered.
+
+## 2026-12-06 05:10
+
+### Added
+
+- **Customer Notes, Waitlist Reliability Summary & Poor-Performer Flagging**: added a persistent **Customer History & Notes** section inside the **Order Detail Drawer** displaying how many waitlists a customer has joined, how many they completed (with completion rate), how many were not completed, and an expandable full order history across Odoo, manual, and ignored waitlist records. You can record general customer notes (such as no-shows or unplaced pre-orders) and toggle a **Flag Customer** marker with an optional short reason (all backed by 1-click Undo checkpoints); flagged customers immediately display a clear flag indicator next to their name across the **Calendar**, **Waitlist Queue** (with completion ratio and note preview), **Needs Attention** & **Reconciliation** banners, **Orders** list (including a new **Flagged** filter toggle), **Standing Orders**, customer autocomplete suggestions, and an instant inline warning banner inside **Quick Add** whenever a new order comes in from them.
+
 ## 2026-12-05 11:40
 
 ### Added

@@ -4,7 +4,15 @@ import {
   DEFAULT_TRACKING_GRANULARITY,
   normalizeGranularity,
 } from '../shared/generators';
+import {
+  buildCustomerKey,
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+  normalizeCustomerEmail,
+  normalizeCustomerName,
+} from '../shared/customerProfiles';
 import type {
+  CustomerProfile,
   CustomerSuggestion,
   DailySupplyEntry,
   OrderChatterMessage,
@@ -495,5 +503,197 @@ export function listCustomerDirectory(
     return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
   });
 
-  return filtered.slice(0, safeLimit);
+  const profiles = listCustomerProfiles(db);
+  const allOrders = listAllOrders(db);
+
+  const enriched = filtered.slice(0, safeLimit).map((entry) => {
+    const identity = {
+      customerName: entry.name,
+      customerEmail: entry.email,
+      odooPartnerId: entry.odooPartnerId,
+    };
+    const profile = findMatchingCustomerProfile(identity, profiles);
+    const summary = computeCustomerSummary(identity, allOrders);
+    return {
+      ...entry,
+      isFlagged: Boolean(profile?.isFlagged),
+      flagReason: profile?.flagReason ?? null,
+      notes: profile?.notes ? profile.notes : null,
+      waitlistCount: summary.waitlistCount,
+      completedCount: summary.completedCount,
+    };
+  });
+
+  return enriched;
 }
+
+interface RawCustomerProfileRow {
+  customer_key: string;
+  display_name: string;
+  normalized_name: string;
+  normalized_email: string | null;
+  odoo_partner_id: number | null;
+  is_flagged: number;
+  flag_reason: string | null;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapCustomerProfileRow(row: RawCustomerProfileRow): CustomerProfile {
+  return {
+    customerKey: row.customer_key,
+    displayName: row.display_name,
+    normalizedName: row.normalized_name,
+    normalizedEmail: row.normalized_email ?? null,
+    odooPartnerId:
+      typeof row.odoo_partner_id === 'number' && row.odoo_partner_id > 0
+        ? row.odoo_partner_id
+        : null,
+    isFlagged: Boolean(row.is_flagged),
+    flagReason: row.flag_reason?.trim() ? row.flag_reason.trim() : null,
+    notes: row.notes ?? '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listCustomerProfiles(db: Database.Database): CustomerProfile[] {
+  const rows = db
+    .prepare(
+      `SELECT customer_key, display_name, normalized_name, normalized_email, odoo_partner_id,
+              is_flagged, flag_reason, notes, created_at, updated_at
+       FROM customer_profiles
+       ORDER BY is_flagged DESC, display_name COLLATE NOCASE ASC`
+    )
+    .all() as RawCustomerProfileRow[];
+
+  return rows.map(mapCustomerProfileRow);
+}
+
+export function upsertCustomerProfile(
+  db: Database.Database,
+  input: {
+    customerKey?: string | null;
+    displayName: string;
+    email?: string | null;
+    odooPartnerId?: number | null;
+    isFlagged: boolean;
+    flagReason?: string | null;
+    notes: string;
+  }
+): CustomerProfile {
+  const cleanName = input.displayName.trim();
+  const normalizedName = normalizeCustomerName(cleanName);
+  const normalizedEmail = normalizeCustomerEmail(input.email);
+  const partnerId =
+    typeof input.odooPartnerId === 'number' &&
+    Number.isInteger(input.odooPartnerId) &&
+    input.odooPartnerId > 0
+      ? input.odooPartnerId
+      : null;
+
+  const isFlagged = Boolean(input.isFlagged);
+  const cleanFlagReason =
+    isFlagged && typeof input.flagReason === 'string' && input.flagReason.trim()
+      ? input.flagReason.trim().slice(0, 240)
+      : null;
+  const cleanNotes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 5000) : '';
+
+  const existingProfiles = listCustomerProfiles(db);
+  const existing = findMatchingCustomerProfile(
+    {
+      customerKey: input.customerKey ?? null,
+      customerName: cleanName,
+      customerEmail: normalizedEmail,
+      odooPartnerId: partnerId,
+    },
+    existingProfiles
+  );
+
+  const nowIso = new Date().toISOString();
+  const targetKey =
+    existing?.customerKey ??
+    buildCustomerKey({
+      customerName: cleanName,
+      customerEmail: normalizedEmail,
+      odooPartnerId: partnerId,
+    });
+
+  // Remove empty unflagged rows so cleared profiles stay tidy
+  if (!isFlagged && !cleanNotes && !cleanFlagReason) {
+    if (existing) {
+      db.prepare('DELETE FROM customer_profiles WHERE customer_key = ?').run(existing.customerKey);
+    }
+    return {
+      customerKey: targetKey,
+      displayName: cleanName,
+      normalizedName,
+      normalizedEmail: normalizedEmail ?? existing?.normalizedEmail ?? null,
+      odooPartnerId: partnerId ?? existing?.odooPartnerId ?? null,
+      isFlagged: false,
+      flagReason: null,
+      notes: '',
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+  }
+
+  const effectiveEmail = normalizedEmail ?? existing?.normalizedEmail ?? null;
+  const effectivePartnerId = partnerId ?? existing?.odooPartnerId ?? null;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE customer_profiles
+       SET display_name = ?,
+           normalized_name = ?,
+           normalized_email = ?,
+           odoo_partner_id = ?,
+           is_flagged = ?,
+           flag_reason = ?,
+           notes = ?,
+           updated_at = ?
+       WHERE customer_key = ?`
+    ).run(
+      cleanName || existing.displayName,
+      normalizedName || existing.normalizedName,
+      effectiveEmail,
+      effectivePartnerId,
+      isFlagged ? 1 : 0,
+      cleanFlagReason,
+      cleanNotes,
+      nowIso,
+      existing.customerKey
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO customer_profiles (
+         customer_key, display_name, normalized_name, normalized_email, odoo_partner_id,
+         is_flagged, flag_reason, notes, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      targetKey,
+      cleanName,
+      normalizedName,
+      effectiveEmail,
+      effectivePartnerId,
+      isFlagged ? 1 : 0,
+      cleanFlagReason,
+      cleanNotes,
+      nowIso,
+      nowIso
+    );
+  }
+
+  const saved = db
+    .prepare(
+      `SELECT customer_key, display_name, normalized_name, normalized_email, odoo_partner_id,
+              is_flagged, flag_reason, notes, created_at, updated_at
+       FROM customer_profiles
+       WHERE customer_key = ?`
+    )
+    .get(targetKey) as RawCustomerProfileRow;
+
+  return mapCustomerProfileRow(saved);
+}
+

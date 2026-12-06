@@ -4253,7 +4253,347 @@ describe('Farm Waitlist Frontend DOM & Interaction Tests', () => {
       });
     });
   });
+
+  it('tracks customer notes, waitlist completion summary, and poor-performer flags across Order Drawer, Calendar, Queue, Orders filter, Standing Orders, and Quick Add', async () => {
+    const ws = makeBaseWorkspace();
+    ws.today = '2026-11-25';
+    ws.orders = [
+      // 1. Slotted pre-approved order for Nora NoShow (past-due so also appears in Needs Attention banner)
+      {
+        ...ws.orders[0],
+        id: 801,
+        customerName: 'Nora NoShow',
+        customerEmail: 'nora@example.com',
+        odooPartnerId: 901,
+        status: 'pre_approved',
+        slottedDate: '2026-11-23',
+        preApprovedAt: '2026-11-21T15:00:00.000Z',
+        items: [{ id: 1, trackedItemId: 1, quantity: 2 }],
+      },
+      // 2. Active unslotted waitlist order for Nora NoShow
+      {
+        ...ws.orders[1],
+        id: 802,
+        customerName: 'Nora NoShow',
+        customerEmail: 'nora@example.com',
+        odooPartnerId: 901,
+        status: 'waitlist',
+        slottedDate: null,
+        items: [{ id: 2, trackedItemId: 1, quantity: 3 }],
+      },
+      // 3. Completed confirmed order for Nora NoShow
+      {
+        ...ws.orders[0],
+        id: 803,
+        customerName: 'Nora NoShow',
+        customerEmail: 'nora@example.com',
+        odooPartnerId: 901,
+        status: 'confirmed',
+        slottedDate: '2026-11-24',
+        items: [{ id: 3, trackedItemId: 1, quantity: 1 }],
+      },
+      // 4. Unflagged other customer for Orders Flagged filter verification
+      {
+        ...ws.orders[0],
+        id: 804,
+        customerName: 'Reliable Ray',
+        customerEmail: 'ray@example.com',
+        odooPartnerId: 902,
+        status: 'confirmed',
+        slottedDate: '2026-11-24',
+        items: [{ id: 4, trackedItemId: 1, quantity: 2 }],
+      },
+    ];
+    ws.ignoredOrders = [
+      {
+        ...ws.orders[1],
+        id: 805,
+        customerName: 'Nora NoShow',
+        customerEmail: 'nora@example.com',
+        odooPartnerId: 901,
+        status: 'ignored',
+        slottedDate: null,
+        items: [{ id: 5, trackedItemId: 1, quantity: 2 }],
+      },
+    ];
+    ws.overdueOrders = [ws.orders[0]];
+    ws.standingOrders = [
+      {
+        id: 55,
+        customerName: 'Nora NoShow',
+        customerContact: 'nora@example.com',
+        pickupChannelId: 1,
+        cadence: 'weekly',
+        weekday: 6,
+        startDate: '2026-11-01',
+        isActive: true,
+        notes: null,
+        items: [{ trackedItemId: 1, quantity: 2 }],
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      },
+    ];
+    ws.customerProfiles = [];
+
+    const profileSaves: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        if (input.startsWith('./api/customers')) {
+          const noraProfile = ws.customerProfiles?.[0];
+          return new Response(
+            JSON.stringify({
+              customers: [
+                {
+                  key: 'odoo:901',
+                  name: 'Nora NoShow',
+                  email: 'nora@example.com',
+                  phone: '555-0199',
+                  odooPartnerId: 901,
+                  source: 'odoo',
+                  isFlagged: Boolean(noraProfile?.isFlagged),
+                  flagReason: noraProfile?.flagReason ?? null,
+                  notes: noraProfile?.notes ?? '',
+                  waitlistCount: 4,
+                  completedCount: 1,
+                },
+              ],
+              odooCustomersCount: 1,
+              odooConfigured: true,
+            }),
+            { status: 200 }
+          );
+        }
+        if (input === './api/customer-profiles' && method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          profileSaves.push(body);
+          const nextProfile = {
+            customerKey: 'odoo:901',
+            displayName: String(body.displayName ?? 'Nora NoShow'),
+            normalizedName: 'nora noshow',
+            normalizedEmail: 'nora@example.com',
+            odooPartnerId: 901,
+            isFlagged: Boolean(body.isFlagged),
+            flagReason: (body.flagReason as string | null) ?? null,
+            notes: String(body.notes ?? ''),
+            createdAt: '2026-11-25T15:00:00.000Z',
+            updatedAt: '2026-11-25T15:00:00.000Z',
+          };
+          ws.customerProfiles = [nextProfile];
+          return new Response(JSON.stringify({ profile: nextProfile }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Open Nora's order 801 -> inspect Customer History & Notes summary stats
+    await user.click(await screen.findByTestId('order-chip-801'));
+    expect(await screen.findByTestId('customer-profile-section')).toBeInTheDocument();
+    const stats = screen.getByTestId('customer-summary-stats');
+    expect(stats).toHaveTextContent('Waitlists: 4');
+    expect(stats).toHaveTextContent('Completed: 1');
+    expect(stats).toHaveTextContent('(25%)');
+    expect(stats).toHaveTextContent('Not completed: 2');
+    expect(stats).toHaveTextContent('Standing: 1');
+
+    // Expand customer order history and confirm all 4 waitlist entries (including ignored #805) are shown
+    await user.click(screen.getByTestId('customer-history-toggle-btn'));
+    expect(screen.getByTestId('customer-history-row-801')).toBeInTheDocument();
+    expect(screen.getByTestId('customer-history-row-805')).toHaveTextContent('Dismissed');
+
+    // 2. Toggle Flag Customer, add Flag Reason & persistent Customer Notes, and Save
+    await user.click(screen.getByTestId('customer-flag-toggle-btn'));
+    await user.type(screen.getByTestId('customer-flag-reason-input'), 'No-show after pre-approval');
+    await user.type(
+      screen.getByTestId('customer-notes-input'),
+      'Did not place final order after pre-approval twice.'
+    );
+    await user.click(screen.getByTestId('customer-profile-save-btn'));
+
+    await waitFor(() => {
+      expect(profileSaves).toHaveLength(2);
+      expect(profileSaves[0]).toMatchObject({
+        displayName: 'Nora NoShow',
+        isFlagged: true,
+      });
+      expect(profileSaves[1]).toMatchObject({
+        displayName: 'Nora NoShow',
+        email: 'nora@example.com',
+        odooPartnerId: 901,
+        isFlagged: true,
+        flagReason: 'No-show after pre-approval',
+        notes: 'Did not place final order after pre-approval twice.',
+      });
+    });
+
+    // Header flag badge appears immediately in the Order Detail Drawer
+    expect(await screen.findByTestId('order-header-customer-flag')).toHaveTextContent('Flagged');
+    await user.click(screen.getByTestId('close-order-drawer-btn'));
+
+    // 3. Flag badges appear immediately on Calendar chip, Waitlist Queue card, and Needs Attention banner
+    expect(screen.getByTestId('customer-flag-chip-801')).toBeInTheDocument();
+    expect(screen.getByTestId('customer-flag-overdue-801')).toBeInTheDocument();
+    expect(screen.getByTestId('customer-flag-queue-802')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-customer-flag-summary-802')).toHaveTextContent('1/4 completed');
+    expect(screen.getByTestId('queue-customer-flag-summary-802')).toHaveTextContent(
+      'No-show after pre-approval'
+    );
+
+    // 4. Navigate to Orders page -> switch to All scope so past & active orders are visible, check flag badge & Flagged filter
+    await user.click(screen.getByTestId('nav-orders'));
+    await user.click(await screen.findByTestId('order-list-scope-all'));
+    expect(await screen.findByTestId('customer-flag-list-801')).toBeInTheDocument();
+    expect(screen.getByTestId('order-list-row-804')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('order-list-flagged-filter'));
+    expect(screen.getByTestId('order-list-row-801')).toBeInTheDocument();
+    expect(screen.queryByTestId('order-list-row-804')).not.toBeInTheDocument();
+    expect(screen.getByTestId('order-list-active-flagged')).toBeInTheDocument();
+
+    // 5. Navigate to Standing Orders -> flag badge appears next to Nora's standing rule
+    await user.click(screen.getByTestId('nav-standing'));
+    expect(await screen.findByTestId('customer-flag-standing-55')).toBeInTheDocument();
+
+    // 6. Open Quick Add modal and type Nora -> inline warning banner immediately alerts operator
+    await user.click(screen.getByTestId('quick-add-order-btn'));
+    const customerInput = await screen.findByTestId('quick-add-customer-input');
+    await user.type(customerInput, 'Nora NoShow');
+    const warning = await screen.findByTestId('quick-add-customer-warning');
+    expect(warning).toHaveTextContent('Flagged Customer');
+    expect(warning).toHaveTextContent('No-show after pre-approval');
+    expect(warning).toHaveTextContent('Waitlists: 4 · Completed: 1 (25%)');
+    expect(warning).toHaveTextContent('Did not place final order after pre-approval twice.');
+  });
+
+  it('filters the Unslotted Waitlist (Active and Ignored tabs) via live search while preserving true queue rank', async () => {
+    const ws = makeBaseWorkspace();
+    ws.today = '2026-11-24';
+    ws.orders = [
+      {
+        ...ws.orders[1],
+        id: 901,
+        customerName: 'Alice Apple',
+        customerEmail: 'alice@example.com',
+        odooQuotationName: 'S00501',
+        status: 'waitlist',
+        slottedDate: null,
+        odooCreatedAtLocal: '2026-11-18 09:00:00',
+        notes: 'Prefers morning pickup',
+        items: [{ id: 1, trackedItemId: 1, quantity: 2 }],
+      },
+      {
+        ...ws.orders[1],
+        id: 902,
+        customerName: 'Bob Berry',
+        customerEmail: 'bob@example.com',
+        odooQuotationName: 'S00502',
+        status: 'waitlist',
+        slottedDate: null,
+        odooCreatedAtLocal: '2026-11-19 09:00:00',
+        notes: 'Call before Saturday market',
+        items: [{ id: 2, trackedItemId: 1, quantity: 4 }],
+      },
+      {
+        ...ws.orders[1],
+        id: 903,
+        customerName: 'Clara Clementine',
+        customerEmail: 'clara@example.com',
+        odooQuotationName: 'S00503',
+        status: 'waitlist',
+        slottedDate: null,
+        odooCreatedAtLocal: '2026-11-20 09:00:00',
+        notes: 'Extra carton requested',
+        items: [{ id: 3, trackedItemId: 1, quantity: 3 }],
+      },
+    ];
+    ws.ignoredOrders = [
+      {
+        ...ws.orders[1],
+        id: 904,
+        customerName: 'Dan Dismissed',
+        odooQuotationName: 'S00504',
+        status: 'ignored',
+        slottedDate: null,
+      },
+      {
+        ...ws.orders[1],
+        id: 905,
+        customerName: 'Eva Excluded',
+        odooQuotationName: 'S00505',
+        status: 'ignored',
+        slottedDate: null,
+      },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (input.startsWith('./api/workspace')) {
+          return new Response(JSON.stringify(ws), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByTestId('queue-order-901')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-order-902')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-order-903')).toBeInTheDocument();
+
+    // 1. Search by customer name ("Clara") -> isolates #3 while preserving true rank #3
+    const searchInput = screen.getByTestId('waitlist-search-input');
+    await user.type(searchInput, 'clara');
+    expect(screen.queryByTestId('queue-order-901')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('queue-order-902')).not.toBeInTheDocument();
+    expect(screen.getByTestId('queue-order-903')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-rank-903')).toHaveTextContent('#3');
+    expect(screen.getByTestId('waitlist-search-count')).toHaveTextContent('Showing 1 of 3');
+    // Reorder arrows are hidden while filtered so partial subset isn't scrambled
+    expect(screen.queryByTestId('queue-move-up-903')).not.toBeInTheDocument();
+
+    // 2. Clear via inline X button -> all 3 orders return
+    await user.click(screen.getByTestId('waitlist-search-clear-btn'));
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByTestId('queue-order-901')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-order-902')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-order-903')).toBeInTheDocument();
+
+    // 3. Search by Odoo quotation ref ("S00502") -> matches Bob Berry (#2)
+    await user.type(searchInput, 'S00502');
+    expect(screen.getByTestId('queue-order-902')).toBeInTheDocument();
+    expect(screen.getByTestId('queue-rank-902')).toHaveTextContent('#2');
+    expect(screen.queryByTestId('queue-order-901')).not.toBeInTheDocument();
+
+    // 4. Non-matching search displays clean empty state with Clear search button
+    await user.clear(searchInput);
+    await user.type(searchInput, 'nonexistent-buyer');
+    expect(screen.getByTestId('waitlist-search-empty')).toHaveTextContent('nonexistent-buyer');
+    await user.click(screen.getByTestId('waitlist-search-empty-clear-btn'));
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByTestId('queue-order-901')).toBeInTheDocument();
+
+    // 5. Switch to Ignored tab and filter ignored orders
+    await user.click(screen.getByTestId('toggle-ignored-orders-btn'));
+    expect(screen.getByTestId('ignored-order-904')).toBeInTheDocument();
+    expect(screen.getByTestId('ignored-order-905')).toBeInTheDocument();
+    await user.type(searchInput, 'Eva');
+    expect(screen.queryByTestId('ignored-order-904')).not.toBeInTheDocument();
+    expect(screen.getByTestId('ignored-order-905')).toBeInTheDocument();
+    expect(screen.getByTestId('waitlist-search-count')).toHaveTextContent('Showing 1 of 2');
+  });
 });
+
+
 
 
 

@@ -1,4 +1,4 @@
-import { RefreshCw, User } from 'lucide-react';
+import { Flag, RefreshCw, User } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import type { CustomerSuggestion } from '../shared/types';
@@ -260,10 +260,25 @@ export function CustomerAutocompleteInput({
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-[#F0F6FC]">
                     <User className="h-3.5 w-3.5 shrink-0 text-[#8B949E]" aria-hidden="true" />
                     <span className="truncate">{cust.name}</span>
+                    {cust.isFlagged && (
+                      <span
+                        data-testid={`customer-option-flagged-${idx}`}
+                        title={cust.flagReason || cust.notes || 'Flagged customer'}
+                        className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-semibold text-[#F87171]"
+                      >
+                        <Flag className="h-3 w-3 fill-[#DC2626]/40 text-[#F87171]" aria-hidden="true" />
+                        Flagged
+                      </span>
+                    )}
                   </div>
-                  {contactLine && (
-                    <div className="mt-0.5 truncate pl-5 text-[11px] text-[#8B949E]">
-                      {contactLine}
+                  {(contactLine || (cust.waitlistCount ?? 0) > 0) && (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 truncate pl-5 text-[11px] text-[#8B949E]">
+                      {contactLine && <span className="truncate">{contactLine}</span>}
+                      {(cust.waitlistCount ?? 0) > 0 && (
+                        <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#9BA3AE]">
+                          {cust.completedCount ?? 0}/{cust.waitlistCount} completed
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

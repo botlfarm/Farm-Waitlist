@@ -332,6 +332,28 @@ export interface BackupPreviewStatus {
   backupCreatedAt: string | null;
 }
 
+export interface CustomerProfile {
+  customerKey: string;
+  displayName: string;
+  normalizedName: string;
+  normalizedEmail: string | null;
+  odooPartnerId: number | null;
+  isFlagged: boolean;
+  flagReason: string | null;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerOrderSummary {
+  waitlistCount: number;
+  completedCount: number;
+  inProgressCount: number;
+  notCompletedCount: number;
+  standingOrderCount: number;
+  completionRate: number | null; // 0..100 integer when waitlistCount > 0, else null
+}
+
 export interface CustomerSuggestion {
   key: string;
   name: string;
@@ -339,6 +361,11 @@ export interface CustomerSuggestion {
   phone: string | null;
   odooPartnerId: number | null;
   source: 'odoo' | 'local';
+  isFlagged?: boolean;
+  flagReason?: string | null;
+  notes?: string | null;
+  waitlistCount?: number;
+  completedCount?: number;
 }
 
 export interface WorkspacePayload {
@@ -360,6 +387,7 @@ export interface WorkspacePayload {
   reconciliationOrders: OrderRecord[];
   ignoredOrders: OrderRecord[];
   standingOrders: StandingOrder[];
+  customerProfiles?: CustomerProfile[];
   checkpoints: CheckpointSummary[];
   sandboxStatus?: SandboxStatus;
   backupPreviewStatus?: BackupPreviewStatus;

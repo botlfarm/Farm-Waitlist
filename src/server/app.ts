@@ -64,9 +64,11 @@ import {
   getOrderById,
   listAllOrders,
   listCustomerDirectory,
+  listCustomerProfiles,
   listDailySupplyEntries,
   listPickupChannels,
   listTrackedItems,
+  upsertCustomerProfile,
 } from './repository';
 import { buildSnippetForDatabase, publishSnippetSnapshotToGithub } from './snippetService';
 import { listStandingOrders, materializeStandingOrders } from './standingEngine';
@@ -336,6 +338,7 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       reconciliationOrders,
       ignoredOrders,
       standingOrders: listStandingOrders(db),
+      customerProfiles: listCustomerProfiles(db),
       checkpoints: listCheckpoints(db),
       sandboxStatus: dbManager.getSandboxStatus(),
       backupPreviewStatus: dbManager.getBackupPreviewStatus(),
@@ -2477,6 +2480,70 @@ export function createApiRouter(options: CreateAppOptions): express.Router {
       odooCustomersCount: countOdooCustomers(db),
       odooConfigured: Boolean(config.odoo),
     });
+  });
+
+  router.get('/customer-profiles', (_req: Request, res: Response) => {
+    const db = dbManager.db;
+    res.json({ profiles: listCustomerProfiles(db) });
+  });
+
+  router.put('/customer-profiles', (req: Request, res: Response) => {
+    const db = dbManager.db;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawName =
+      typeof body.displayName === 'string'
+        ? body.displayName
+        : typeof body.customerName === 'string'
+          ? body.customerName
+          : '';
+    const displayName = rawName.trim();
+    if (!displayName) {
+      res.status(400).json({ error: 'Customer display name is required' });
+      return;
+    }
+
+    const customerKey =
+      typeof body.customerKey === 'string' && body.customerKey.trim()
+        ? body.customerKey.trim()
+        : null;
+    const email =
+      typeof body.email === 'string'
+        ? body.email.trim() || null
+        : typeof body.customerEmail === 'string'
+          ? body.customerEmail.trim() || null
+          : null;
+    const rawPartnerId = body.odooPartnerId;
+    const odooPartnerId =
+      typeof rawPartnerId === 'number' && Number.isInteger(rawPartnerId) && rawPartnerId > 0
+        ? rawPartnerId
+        : null;
+    const isFlagged = Boolean(body.isFlagged);
+    const rawFlagReason = typeof body.flagReason === 'string' ? body.flagReason.trim() : '';
+    if (rawFlagReason.length > 240) {
+      res.status(400).json({ error: 'Flag reason must be 240 characters or fewer' });
+      return;
+    }
+    const rawNotes = typeof body.notes === 'string' ? body.notes : '';
+    if (rawNotes.length > 5000) {
+      res.status(400).json({ error: 'Customer notes must be 5000 characters or fewer' });
+      return;
+    }
+
+    const label = isFlagged
+      ? `Update customer profile & flag (${displayName})`
+      : `Update customer profile (${displayName})`;
+    captureCheckpoint(db, label);
+
+    const profile = upsertCustomerProfile(db, {
+      customerKey,
+      displayName,
+      email,
+      odooPartnerId,
+      isFlagged,
+      flagReason: rawFlagReason || null,
+      notes: rawNotes,
+    });
+    res.json({ profile });
   });
 
   router.post('/odoo/customers/sync', async (_req: Request, res: Response) => {

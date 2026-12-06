@@ -1,8 +1,19 @@
-import { Plus, Trash2, X } from 'lucide-react';
+import { Flag, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import {
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+} from '../shared/customerProfiles';
 import { isChannelActiveOnDate } from '../shared/supplyEngine';
 import { getIsoWeekday } from '../shared/timezone';
-import type { OrderItemLine, OrderTimingType, PickupChannel, TrackedItem } from '../shared/types';
+import type {
+  CustomerProfile,
+  OrderItemLine,
+  OrderRecord,
+  OrderTimingType,
+  PickupChannel,
+  TrackedItem,
+} from '../shared/types';
 import { CustomerAutocompleteInput } from './CustomerAutocompleteInput';
 
 interface QuickAddOrderModalProps {
@@ -11,6 +22,8 @@ interface QuickAddOrderModalProps {
   initialDate?: string | null;
   items: TrackedItem[];
   channels: PickupChannel[];
+  allOrders?: OrderRecord[];
+  customerProfiles?: CustomerProfile[];
   odooConfigured?: boolean;
   onClose: () => void;
   onSubmit: (payload: {
@@ -32,6 +45,8 @@ export function QuickAddOrderModal({
   initialDate = null,
   items,
   channels,
+  allOrders = [],
+  customerProfiles = [],
   odooConfigured = false,
   onClose,
   onSubmit,
@@ -40,6 +55,7 @@ export function QuickAddOrderModal({
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
+  const [selectedOdooPartnerId, setSelectedOdooPartnerId] = useState<number | null>(null);
   const [timingType, setTimingType] = useState<OrderTimingType>('asap');
   const [requestedDate, setRequestedDate] = useState('');
   const [pickupChannelId, setPickupChannelId] = useState<string>('');
@@ -55,6 +71,7 @@ export function QuickAddOrderModal({
     setCustomerName('');
     setCustomerPhone('');
     setCustomerEmail('');
+    setSelectedOdooPartnerId(null);
     setTimingType(prefilledDate ? 'specific_date' : 'asap');
     setRequestedDate(prefilledDate ?? '');
     const activeChannels = channels.filter((c) => c.isActive);
@@ -182,12 +199,70 @@ export function QuickAddOrderModal({
             value={customerName}
             placeholder="e.g., Sarah Miller"
             odooConfigured={odooConfigured}
-            onChange={setCustomerName}
+            onChange={(val) => {
+              setCustomerName(val);
+              setSelectedOdooPartnerId(null);
+            }}
             onSelectCustomer={(cust) => {
               if (cust.phone) setCustomerPhone(cust.phone);
               if (cust.email) setCustomerEmail(cust.email);
+              setSelectedOdooPartnerId(cust.odooPartnerId);
             }}
           />
+
+          {(() => {
+            if (!customerName.trim() && !customerEmail.trim()) return null;
+            const identity = {
+              customerName,
+              customerEmail: customerEmail || null,
+              odooPartnerId: selectedOdooPartnerId,
+            };
+            const matchedProfile = findMatchingCustomerProfile(identity, customerProfiles);
+            const summary = computeCustomerSummary(identity, allOrders, [], today);
+            if (!matchedProfile && summary.waitlistCount === 0) return null;
+            if (!matchedProfile?.isFlagged && !matchedProfile?.notes && summary.waitlistCount === 0) {
+              return null;
+            }
+            return (
+              <div
+                data-testid="quick-add-customer-warning"
+                className={`rounded-md border px-3 py-2.5 text-xs ${
+                  matchedProfile?.isFlagged
+                    ? 'border-[#DC2626]/60 bg-[#DC2626]/10 text-[#FCA5A5]'
+                    : 'border-[#283340] bg-[#0F1419] text-[#C9D1D9]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    {matchedProfile?.isFlagged && (
+                      <>
+                        <Flag
+                          className="h-3.5 w-3.5 shrink-0 fill-[#DC2626]/40 text-[#F87171]"
+                          aria-hidden="true"
+                        />
+                        <span className="text-[#F87171]">
+                          Flagged Customer
+                          {matchedProfile.flagReason ? ` · ${matchedProfile.flagReason}` : ''}
+                        </span>
+                      </>
+                    )}
+                    {!matchedProfile?.isFlagged && (
+                      <span className="text-[#E6EDF3]">Returning Customer</span>
+                    )}
+                  </div>
+                  <span className="font-mono text-[11px] tabular-nums text-[#C9D1D9]">
+                    Waitlists: {summary.waitlistCount} · Completed: {summary.completedCount}
+                    {summary.completionRate !== null ? ` (${summary.completionRate}%)` : ''}
+                  </span>
+                </div>
+                {matchedProfile?.notes && (
+                  <p className="mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed text-[#E6EDF3]">
+                    {matchedProfile.notes}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-2 gap-3">
             <div>

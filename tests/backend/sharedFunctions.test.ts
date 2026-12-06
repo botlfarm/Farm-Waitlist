@@ -19,6 +19,15 @@ import {
   serializeAvailabilityForHash,
 } from '../../src/shared/generators';
 import {
+  buildCustomerKey,
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+  getCustomerOrders,
+  isSameCustomerIdentity,
+  normalizeCustomerEmail,
+  normalizeCustomerName,
+} from '../../src/shared/customerProfiles';
+import {
   buildOrderOdooChain,
   findReplacementCandidates,
   isStandingRecurringOrder,
@@ -1212,3 +1221,207 @@ describe('Shared Timezone & Date Utility Unit Tests', () => {
     ).toEqual([]);
   });
 });
+
+describe('Shared Customer Profiles & Reliability Summary Unit Tests', () => {
+  it('normalizes names/emails and builds canonical customer keys by partner ID, email, then name', () => {
+    expect(normalizeCustomerName('  Alice   VAN   Doren ')).toBe('alice van doren');
+    expect(normalizeCustomerName(null)).toBe('');
+
+    expect(normalizeCustomerEmail('  ALICE@Farm.com ')).toBe('alice@farm.com');
+    expect(normalizeCustomerEmail('not-an-email')).toBeNull();
+    expect(normalizeCustomerEmail('')).toBeNull();
+
+    expect(
+      buildCustomerKey({
+        customerName: 'Alice Smith',
+        customerEmail: 'alice@example.com',
+        odooPartnerId: 42,
+      })
+    ).toBe('odoo:42');
+    expect(
+      buildCustomerKey({
+        customerName: 'Alice Smith',
+        customerEmail: 'ALICE@Example.com',
+        odooPartnerId: null,
+      })
+    ).toBe('email:alice@example.com');
+    expect(
+      buildCustomerKey({
+        customerName: '  Alice   Smith ',
+        customerEmail: null,
+        odooPartnerId: null,
+      })
+    ).toBe('name:alice smith');
+  });
+
+  it('matches customer identities and profiles across customerKey, Odoo partner ID, email, and name', () => {
+    expect(
+      isSameCustomerIdentity(
+        { customerName: 'Alice S.', odooPartnerId: 88, customerEmail: null },
+        { customerName: 'Alice Smith', odooPartnerId: 88, customerEmail: 'alice@example.com' }
+      )
+    ).toBe(true);
+    expect(
+      isSameCustomerIdentity(
+        { customerName: 'Different Name', customerEmail: 'ALICE@example.com' },
+        { customerName: 'Alice Smith', customerEmail: 'alice@example.com' }
+      )
+    ).toBe(true);
+    expect(
+      isSameCustomerIdentity(
+        { customerName: '  Alice   Smith ', customerEmail: null },
+        { customerName: 'alice smith', customerEmail: null }
+      )
+    ).toBe(true);
+    expect(
+      isSameCustomerIdentity(
+        { customerName: 'Alice Smith', customerEmail: 'alice@example.com' },
+        { customerName: 'Bob Jones', customerEmail: 'bob@example.com' }
+      )
+    ).toBe(false);
+
+    const profiles = [
+      {
+        customerKey: 'odoo:88',
+        displayName: 'Alice Smith',
+        normalizedName: 'alice smith',
+        normalizedEmail: 'alice@example.com',
+        odooPartnerId: 88,
+        isFlagged: true,
+        flagReason: 'No-show twice',
+        notes: 'Missed Friday pickup without notice.',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        customerKey: 'name:bob jones',
+        displayName: 'Bob Jones',
+        normalizedName: 'bob jones',
+        normalizedEmail: null,
+        odooPartnerId: null,
+        isFlagged: false,
+        flagReason: null,
+        notes: 'Prefers afternoon pickup.',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:00:00.000Z',
+      },
+    ];
+
+    expect(findMatchingCustomerProfile({ customerName: 'Anyone', customerKey: 'odoo:88' }, profiles)?.customerKey).toBe('odoo:88');
+    expect(findMatchingCustomerProfile({ customerName: 'A. Smith', odooPartnerId: 88 }, profiles)?.customerKey).toBe('odoo:88');
+    expect(findMatchingCustomerProfile({ customerName: 'A. S.', customerEmail: 'ALICE@example.com' }, profiles)?.customerKey).toBe('odoo:88');
+    expect(findMatchingCustomerProfile({ customerName: '  bob   jones ' }, profiles)?.customerKey).toBe('name:bob jones');
+    expect(findMatchingCustomerProfile({ customerName: 'Unknown Person' }, profiles)).toBeNull();
+    expect(findMatchingCustomerProfile({ customerName: 'Alice Smith' }, [])).toBeNull();
+  });
+
+  it('sorts customer order history newest-first and computes waitlist completion summary accurately', () => {
+    const orders: OrderRecord[] = [
+      makeOrder({
+        id: 1,
+        customerName: 'Alice Smith',
+        customerEmail: 'alice@example.com',
+        odooPartnerId: 88,
+        status: 'confirmed',
+        slottedDate: '2026-11-10',
+      }),
+      makeOrder({
+        id: 2,
+        customerName: 'Alice Smith',
+        customerEmail: 'alice@example.com',
+        odooPartnerId: 88,
+        status: 'ignored',
+        slottedDate: null,
+        createdAt: '2026-11-15T12:00:00.000Z',
+      }),
+      makeOrder({
+        id: 3,
+        customerName: 'Alice Smith',
+        customerEmail: null,
+        odooPartnerId: null,
+        status: 'pre_approved',
+        slottedDate: '2026-11-20', // past today (2026-12-06) -> not completed
+      }),
+      makeOrder({
+        id: 4,
+        customerName: 'Alice Smith',
+        customerEmail: 'alice@example.com',
+        odooPartnerId: 88,
+        status: 'waitlist',
+        slottedDate: null,
+        requestedDate: '2026-12-10',
+      }),
+      // Standing recurring occurrence should NOT inflate waitlist counts
+      makeOrder({
+        id: 5,
+        source: 'standing',
+        standingOrderId: 9,
+        standingOccurrenceDate: '2026-12-12',
+        customerName: 'Alice Smith',
+        status: 'slotted',
+        slottedDate: '2026-12-12',
+      }),
+      // Unrelated customer
+      makeOrder({
+        id: 6,
+        customerName: 'Other Buyer',
+        status: 'confirmed',
+        slottedDate: '2026-12-01',
+      }),
+    ];
+
+    const standingOrders = [
+      {
+        id: 9,
+        customerName: 'Alice Smith',
+        customerContact: 'alice@example.com',
+        pickupChannelId: 1,
+        cadence: 'weekly' as const,
+        weekday: 6,
+        startDate: '2026-11-01',
+        isActive: true,
+        notes: null,
+        items: [{ trackedItemId: 1, quantity: 2 }],
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      },
+    ];
+
+    const history = getCustomerOrders(
+      { customerName: 'Alice Smith', customerEmail: 'alice@example.com', odooPartnerId: 88 },
+      orders
+    );
+    expect(history.map((o) => o.id)).toEqual([5, 4, 3, 2, 1]);
+
+    const summary = computeCustomerSummary(
+      { customerName: 'Alice Smith', customerEmail: 'alice@example.com', odooPartnerId: 88 },
+      orders,
+      standingOrders,
+      '2026-12-06'
+    );
+    expect(summary).toEqual({
+      waitlistCount: 4,
+      completedCount: 1,
+      inProgressCount: 1,
+      notCompletedCount: 2,
+      standingOrderCount: 1,
+      completionRate: 25,
+    });
+
+    const emptySummary = computeCustomerSummary(
+      { customerName: 'Brand New Customer' },
+      orders,
+      standingOrders,
+      '2026-12-06'
+    );
+    expect(emptySummary).toEqual({
+      waitlistCount: 0,
+      completedCount: 0,
+      inProgressCount: 0,
+      notCompletedCount: 0,
+      standingOrderCount: 0,
+      completionRate: null,
+    });
+  });
+});
+

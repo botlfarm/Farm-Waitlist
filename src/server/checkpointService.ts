@@ -11,6 +11,7 @@ interface CheckpointState {
   standingOrders?: Record<string, unknown>[];
   standingOrderRevisions?: Record<string, unknown>[];
   standingOrderExceptions: Record<string, unknown>[];
+  customerProfiles?: Record<string, unknown>[];
 }
 
 const MAX_AUTO_CHECKPOINTS = 25;
@@ -39,6 +40,9 @@ export function captureCheckpoint(
       .all() as Record<string, unknown>[],
     standingOrderExceptions: db
       .prepare('SELECT * FROM standing_order_exceptions')
+      .all() as Record<string, unknown>[],
+    customerProfiles: db
+      .prepare('SELECT * FROM customer_profiles')
       .all() as Record<string, unknown>[],
   };
 
@@ -125,6 +129,11 @@ export function restoreCheckpointById(
       if (Array.isArray(state.standingOrderRevisions)) {
         insertRows(db, 'standing_order_revisions', state.standingOrderRevisions);
       }
+    }
+
+    if (Array.isArray(state.customerProfiles)) {
+      db.prepare('DELETE FROM customer_profiles').run();
+      insertRows(db, 'customer_profiles', state.customerProfiles);
     }
 
     insertRows(db, 'orders', state.orders);

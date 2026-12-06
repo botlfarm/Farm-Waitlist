@@ -8,6 +8,7 @@ import {
   ChevronUp,
   ExternalLink,
   Eye,
+  Flag,
   GitMerge,
   Lock,
   Mail,
@@ -20,6 +21,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomerAutocompleteInput } from './CustomerAutocompleteInput';
+import { CustomerFlagBadge } from './CustomerFlagBadge';
+import {
+  computeCustomerSummary,
+  findMatchingCustomerProfile,
+  getCustomerOrders,
+} from '../shared/customerProfiles';
 import { formatQty, resolveOrderHoldStatus } from '../shared/generators';
 import {
   buildOrderOdooChain,
@@ -48,11 +55,13 @@ import {
 } from '../shared/timezone';
 import type {
   CalendarDayProjection,
+  CustomerProfile,
   OrderItemLine,
   OrderRecord,
   OrderStatus,
   PickupChannel,
   SnippetCutoffRule,
+  StandingOrder,
   TrackedItem,
 } from '../shared/types';
 
@@ -76,6 +85,9 @@ export type OrderSavePatch = Partial<{
 interface OrderDetailDrawerProps {
   order: OrderRecord | null;
   allOrders?: OrderRecord[];
+  ignoredOrders?: OrderRecord[];
+  standingOrders?: StandingOrder[];
+  customerProfiles?: CustomerProfile[];
   items: TrackedItem[];
   channels: PickupChannel[];
   days: CalendarDayProjection[];
@@ -90,6 +102,15 @@ interface OrderDetailDrawerProps {
   onClose: () => void;
   onSelectOrder?: (orderId: number) => void;
   onSaveOrder: (orderId: number, patch: OrderSavePatch) => Promise<void>;
+  onSaveCustomerProfile?: (payload: {
+    customerKey?: string | null;
+    displayName: string;
+    email?: string | null;
+    odooPartnerId?: number | null;
+    isFlagged: boolean;
+    flagReason?: string | null;
+    notes: string;
+  }) => Promise<void>;
   onQuickSlotOrder: (
     orderId: number,
     date: string,
@@ -314,6 +335,9 @@ function DuplicateOrderDetailsBody({
 export function OrderDetailDrawer({
   order,
   allOrders = [],
+  ignoredOrders = [],
+  standingOrders = [],
+  customerProfiles = [],
   items,
   channels,
   days,
@@ -328,6 +352,7 @@ export function OrderDetailDrawer({
   onClose,
   onSelectOrder,
   onSaveOrder,
+  onSaveCustomerProfile,
   onQuickSlotOrder,
   onExtendWeeks,
   onPreApprove,
@@ -370,6 +395,13 @@ export function OrderDetailDrawer({
   const [onlyOpenDates, setOnlyOpenDates] = useState(false);
   const [showOffChannel, setShowOffChannel] = useState(false);
 
+  // Customer profile notes & flag state
+  const [customerFlagged, setCustomerFlagged] = useState(false);
+  const [customerFlagReason, setCustomerFlagReason] = useState('');
+  const [customerNotes, setCustomerNotes] = useState('');
+  const [savingCustomerProfile, setSavingCustomerProfile] = useState(false);
+  const [showCustomerHistory, setShowCustomerHistory] = useState(false);
+
   // Duplicate inspection & dismissal state
   const [dismissingDuplicateId, setDismissingDuplicateId] = useState<number | null>(null);
   const [localDismissedIds, setLocalDismissedIds] = useState<number[]>([]);
@@ -377,6 +409,63 @@ export function OrderDetailDrawer({
   const [showAllDuplicates, setShowAllDuplicates] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rowKeyCounter = useRef(0);
+
+  const combinedOrdersForHistory = useMemo(() => {
+    const byId = new Map<number, OrderRecord>();
+    for (const o of allOrders) byId.set(o.id, o);
+    for (const o of ignoredOrders) byId.set(o.id, o);
+    if (order) byId.set(order.id, order);
+    return Array.from(byId.values());
+  }, [allOrders, ignoredOrders, order]);
+
+  const matchedCustomerProfile = useMemo(() => {
+    if (!order) return null;
+    return findMatchingCustomerProfile(
+      {
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        odooPartnerId: order.odooPartnerId,
+      },
+      customerProfiles
+    );
+  }, [order, customerProfiles]);
+
+  const customerSummary = useMemo(() => {
+    if (!order) return null;
+    return computeCustomerSummary(
+      {
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        odooPartnerId: order.odooPartnerId,
+      },
+      combinedOrdersForHistory,
+      standingOrders,
+      today
+    );
+  }, [order, combinedOrdersForHistory, standingOrders, today]);
+
+  const customerHistoryOrders = useMemo(() => {
+    if (!order) return [];
+    return getCustomerOrders(
+      {
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        odooPartnerId: order.odooPartnerId,
+      },
+      combinedOrdersForHistory
+    ).filter((o) => !isStandingRecurringOrder(o));
+  }, [order, combinedOrdersForHistory]);
+
+  useEffect(() => {
+    if (!order) return;
+    setCustomerFlagged(Boolean(matchedCustomerProfile?.isFlagged));
+    setCustomerFlagReason(matchedCustomerProfile?.flagReason ?? '');
+    setCustomerNotes(matchedCustomerProfile?.notes ?? '');
+  }, [order?.id, matchedCustomerProfile]);
+
+  useEffect(() => {
+    setShowCustomerHistory(false);
+  }, [order?.id]);
 
   const getInitialGeneralNotes = (ord: OrderRecord): string => {
     const trimmedNotes = (ord.notes ?? '').trim();
@@ -655,9 +744,32 @@ export function OrderDetailDrawer({
                 </>
               )}
             </div>
-            <h2 className="mt-0.5 truncate font-['Plus_Jakarta_Sans'] text-lg font-bold text-[#F0F6FC]">
-              {order.customerName}
-            </h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2">
+              <h2 className="truncate font-['Plus_Jakarta_Sans'] text-lg font-bold text-[#F0F6FC]">
+                {order.customerName}
+              </h2>
+              <CustomerFlagBadge
+                profile={
+                  customerFlagged
+                    ? {
+                        customerKey: matchedCustomerProfile?.customerKey ?? '',
+                        displayName: order.customerName,
+                        normalizedName: order.customerName.trim().toLowerCase(),
+                        normalizedEmail: order.customerEmail,
+                        odooPartnerId: order.odooPartnerId,
+                        isFlagged: true,
+                        flagReason: customerFlagReason.trim() || null,
+                        notes: customerNotes,
+                        createdAt: matchedCustomerProfile?.createdAt ?? '',
+                        updatedAt: matchedCustomerProfile?.updatedAt ?? '',
+                      }
+                    : null
+                }
+                summary={customerSummary}
+                showReason
+                testId="order-header-customer-flag"
+              />
+            </div>
             {requestedDate && (
               <div
                 data-testid="order-header-requested-pickup"
@@ -1194,6 +1306,304 @@ export function OrderDetailDrawer({
                 </div>
               );
             })()}
+
+          {/* Customer History, Flag & Persistent Customer Notes */}
+          {customerSummary && (
+            <section
+              data-testid="customer-profile-section"
+              aria-label="Customer History and Notes"
+              className={`rounded-lg border p-3.5 sm:p-4 ${
+                customerFlagged
+                  ? 'border-[#DC2626]/60 bg-[#DC2626]/8'
+                  : 'border-[#283340] bg-[#11171D]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <h3 className="font-['Plus_Jakarta_Sans'] text-xs font-bold text-[#F0F6FC]">
+                      Customer History &amp; Notes
+                    </h3>
+                    <div
+                      data-testid="customer-summary-stats"
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-[#C9D1D9]"
+                    >
+                      <span>
+                        Waitlists:{' '}
+                        <strong className="font-mono font-semibold text-[#F0F6FC]">
+                          {customerSummary.waitlistCount}
+                        </strong>
+                      </span>
+                      <span aria-hidden="true" className="text-[#484F58]">
+                        ·
+                      </span>
+                      <span>
+                        Completed:{' '}
+                        <strong className="font-mono font-semibold text-[#4ADE80]">
+                          {customerSummary.completedCount}
+                        </strong>
+                        {customerSummary.completionRate !== null && (
+                          <span className="ml-1 font-mono text-[#8B949E]">
+                            ({customerSummary.completionRate}%)
+                          </span>
+                        )}
+                      </span>
+                      {customerSummary.notCompletedCount > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-[#484F58]">
+                            ·
+                          </span>
+                          <span className="text-[#FBBF24]">
+                            Not completed:{' '}
+                            <strong className="font-mono font-semibold">
+                              {customerSummary.notCompletedCount}
+                            </strong>
+                          </span>
+                        </>
+                      )}
+                      {customerSummary.standingOrderCount > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-[#484F58]">
+                            ·
+                          </span>
+                          <span className="text-[#7DD3FC]">
+                            Standing: {customerSummary.standingOrderCount}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {onSaveCustomerProfile && (
+                  <button
+                    type="button"
+                    disabled={readOnly || savingCustomerProfile}
+                    data-testid="customer-flag-toggle-btn"
+                    onClick={async () => {
+                      const nextFlagged = !customerFlagged;
+                      setCustomerFlagged(nextFlagged);
+                      setSavingCustomerProfile(true);
+                      try {
+                        await onSaveCustomerProfile({
+                          customerKey: matchedCustomerProfile?.customerKey ?? null,
+                          displayName: customerName.trim() || order.customerName,
+                          email: customerEmail.trim() || order.customerEmail,
+                          odooPartnerId: order.odooPartnerId,
+                          isFlagged: nextFlagged,
+                          flagReason: nextFlagged ? customerFlagReason.trim() || null : null,
+                          notes: customerNotes,
+                        });
+                      } catch {
+                        setCustomerFlagged(!nextFlagged);
+                      } finally {
+                        setSavingCustomerProfile(false);
+                      }
+                    }}
+                    className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      customerFlagged
+                        ? 'border-[#DC2626]/70 bg-[#DC2626]/20 text-[#FCA5A5] hover:bg-[#DC2626]/30'
+                        : 'border-[#283340] bg-[#161D24] text-[#C9D1D9] hover:border-[#DC2626]/60 hover:text-[#FCA5A5]'
+                    }`}
+                  >
+                    <Flag
+                      className={`h-3.5 w-3.5 ${
+                        customerFlagged ? 'fill-[#DC2626]/50 text-[#F87171]' : 'text-[#8B949E]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {customerFlagged ? 'Flagged' : 'Flag Customer'}
+                  </button>
+                )}
+              </div>
+
+              {customerFlagged && (
+                <div className="mt-2.5">
+                  <label
+                    htmlFor="customer-flag-reason"
+                    className="mb-1 block text-[11px] font-medium text-[#FCA5A5]"
+                  >
+                    Flag Reason (optional)
+                  </label>
+                  <input
+                    id="customer-flag-reason"
+                    data-testid="customer-flag-reason-input"
+                    type="text"
+                    disabled={readOnly}
+                    maxLength={240}
+                    placeholder="e.g., No-show on pre-order, didn't place order after hold..."
+                    value={customerFlagReason}
+                    onChange={(e) => setCustomerFlagReason(e.target.value)}
+                    className="min-h-[34px] w-full rounded-md border border-[#DC2626]/40 bg-[#0F1419] px-2.5 py-1.5 text-xs text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#F87171] focus:outline-none disabled:opacity-60"
+                  />
+                </div>
+              )}
+
+              <div className="mt-2.5">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="customer-profile-notes"
+                    className="text-[11px] font-medium text-[#C9D1D9]"
+                  >
+                    Customer Notes
+                  </label>
+                  <span className="text-[10px] text-[#8B949E]">
+                    Follows this customer across all orders
+                  </span>
+                </div>
+                <textarea
+                  id="customer-profile-notes"
+                  data-testid="customer-notes-input"
+                  rows={2}
+                  disabled={readOnly}
+                  maxLength={5000}
+                  placeholder="Record no-shows, late pickups, missed pre-orders, or general customer notes..."
+                  value={customerNotes}
+                  onChange={(e) => setCustomerNotes(e.target.value)}
+                  className="w-full rounded-md border border-[#283340] bg-[#0F1419] px-2.5 py-1.5 text-xs text-[#F0F6FC] placeholder:text-[#6E7681] focus:border-[#38BDF8] focus:outline-none disabled:opacity-60"
+                />
+              </div>
+
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                {customerHistoryOrders.length > 0 ? (
+                  <button
+                    type="button"
+                    data-testid="customer-history-toggle-btn"
+                    onClick={() => setShowCustomerHistory((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] hover:underline"
+                  >
+                    {showCustomerHistory ? (
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {showCustomerHistory
+                      ? 'Hide order history'
+                      : `View order history (${customerHistoryOrders.length})`}
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-[#8B949E]">No waitlist orders recorded yet</span>
+                )}
+
+                {onSaveCustomerProfile &&
+                  !readOnly &&
+                  (customerNotes.trim() !== (matchedCustomerProfile?.notes ?? '').trim() ||
+                    (customerFlagged ? customerFlagReason.trim() : '') !==
+                      (matchedCustomerProfile?.flagReason ?? '').trim()) && (
+                    <button
+                      type="button"
+                      disabled={savingCustomerProfile}
+                      data-testid="customer-profile-save-btn"
+                      onClick={async () => {
+                        setSavingCustomerProfile(true);
+                        try {
+                          await onSaveCustomerProfile({
+                            customerKey: matchedCustomerProfile?.customerKey ?? null,
+                            displayName: customerName.trim() || order.customerName,
+                            email: customerEmail.trim() || order.customerEmail,
+                            odooPartnerId: order.odooPartnerId,
+                            isFlagged: customerFlagged,
+                            flagReason: customerFlagged
+                              ? customerFlagReason.trim() || null
+                              : null,
+                            notes: customerNotes,
+                          });
+                        } finally {
+                          setSavingCustomerProfile(false);
+                        }
+                      }}
+                      className="inline-flex min-h-[30px] items-center gap-1 rounded-md bg-[#0EA5E9] px-3 py-1 text-xs font-semibold text-[#0B1117] hover:bg-[#38BDF8] disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      {savingCustomerProfile ? 'Saving...' : 'Save Customer Notes'}
+                    </button>
+                  )}
+              </div>
+
+              {showCustomerHistory && customerHistoryOrders.length > 0 && (
+                <div
+                  data-testid="customer-history-list"
+                  className="mt-2.5 max-h-44 space-y-1.5 overflow-y-auto border-t border-[#283340] pt-2.5"
+                >
+                  {customerHistoryOrders.map((hist) => {
+                    const isCurrent = hist.id === order.id;
+                    const dateLabel = hist.slottedDate
+                      ? formatDateNoYear(hist.slottedDate)
+                      : hist.requestedDate
+                        ? `Req ${formatDateNoYear(hist.requestedDate)}`
+                        : hist.createdAt.slice(0, 10);
+                    const statusLabel =
+                      hist.status === 'confirmed'
+                        ? 'Completed'
+                        : hist.status === 'ignored'
+                          ? 'Dismissed'
+                          : hist.status === 'pre_approved'
+                            ? 'Pre-Approved'
+                            : hist.status === 'slotted'
+                              ? 'Slotted'
+                              : 'Waitlist';
+                    const statusColor =
+                      hist.status === 'confirmed'
+                        ? 'text-[#4ADE80]'
+                        : hist.status === 'ignored' || hist.odooMissingFlagged
+                          ? 'text-[#F87171]'
+                          : hist.status === 'pre_approved'
+                            ? 'text-[#FBBF24]'
+                            : 'text-[#8B949E]';
+                    const qtySummary = hist.items
+                      .map((l) => {
+                        const it = items.find((i) => i.id === l.trackedItemId);
+                        return `${formatQty(l.quantity)} ${it?.name ?? `#${l.trackedItemId}`}`;
+                      })
+                      .join(', ');
+
+                    return (
+                      <div
+                        key={hist.id}
+                        data-testid={`customer-history-row-${hist.id}`}
+                        className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px] ${
+                          isCurrent
+                            ? 'border-[#38BDF8]/50 bg-[#0EA5E9]/10'
+                            : 'border-[#283340]/80 bg-[#0F1419]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2">
+                            <span className="font-mono tabular-nums text-[#E6EDF3]">
+                              {dateLabel}
+                            </span>
+                            <span className={`font-semibold ${statusColor}`}>{statusLabel}</span>
+                            {hist.odooQuotationName && (
+                              <span className="font-mono text-[10px] text-[#8B949E]">
+                                {hist.odooQuotationName}
+                              </span>
+                            )}
+                            {isCurrent && (
+                              <span className="text-[10px] font-medium text-[#38BDF8]">
+                                (Current)
+                              </span>
+                            )}
+                          </div>
+                          {qtySummary && (
+                            <p className="truncate text-[10px] text-[#8B949E]">{qtySummary}</p>
+                          )}
+                        </div>
+                        {!isCurrent && onSelectOrder && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectOrder(hist.id)}
+                            className="shrink-0 text-[11px] font-medium text-[#38BDF8] hover:underline"
+                          >
+                            Open
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* 1. Order Items (Top of card for immediate visibility & quick edits) */}
           <fieldset disabled={readOnly} className="contents">

@@ -1,5 +1,9 @@
 import { CalendarClock, Pause, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import {
+  findMatchingCustomerProfile,
+  normalizeCustomerEmail,
+} from '../shared/customerProfiles';
 import { formatQty } from '../shared/generators';
 import {
   ISO_WEEKDAY_LABELS,
@@ -8,6 +12,7 @@ import {
   formatDateNoYear,
 } from '../shared/timezone';
 import type {
+  CustomerProfile,
   OrderItemLine,
   PickupChannel,
   StandingCadence,
@@ -16,6 +21,7 @@ import type {
   TrackedItem,
 } from '../shared/types';
 import { CustomerAutocompleteInput } from './CustomerAutocompleteInput';
+import { CustomerFlagBadge } from './CustomerFlagBadge';
 
 export interface StandingOrderUpdatePayload {
   customerName: string;
@@ -34,6 +40,7 @@ interface StandingOrdersViewProps {
   items: TrackedItem[];
   channels: PickupChannel[];
   standingOrders: StandingOrder[];
+  customerProfiles?: CustomerProfile[];
   odooConfigured?: boolean;
   readOnly?: boolean;
   initialEditTarget?: { standingOrderId: number; effectiveDate?: string } | null;
@@ -60,6 +67,7 @@ export function StandingOrdersView({
   items,
   channels,
   standingOrders,
+  customerProfiles = [],
   odooConfigured = false,
   readOnly = false,
   initialEditTarget = null,
@@ -536,10 +544,21 @@ export function StandingOrdersView({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-[#F0F6FC]">
                             {rule.customerName}
                           </span>
+                          <CustomerFlagBadge
+                            profile={findMatchingCustomerProfile(
+                              {
+                                customerName: rule.customerName,
+                                customerEmail: normalizeCustomerEmail(rule.customerContact),
+                                odooPartnerId: null,
+                              },
+                              customerProfiles
+                            )}
+                            testId={`customer-flag-standing-${rule.id}`}
+                          />
                           <span
                             className={`text-xs font-medium ${
                               rule.isActive ? 'text-[#4ADE80]' : 'text-[#8B949E]'

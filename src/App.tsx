@@ -613,6 +613,8 @@ export default function App() {
               today={workspace.today}
               timezone={workspace.settings.timezone}
               orders={workspace.orders}
+              ignoredOrders={workspace.ignoredOrders}
+              customerProfiles={workspace.customerProfiles}
               items={workspace.items}
               channels={workspace.channels}
               onSelectOrder={(order) => setSelectedOrderId(order.id)}
@@ -626,6 +628,7 @@ export default function App() {
               items={workspace.items}
               channels={workspace.channels}
               standingOrders={workspace.standingOrders}
+              customerProfiles={workspace.customerProfiles}
               odooConfigured={workspace.odooStatus.configured}
               readOnly={isBackupPreviewActive}
               initialEditTarget={standingEditTarget}
@@ -761,6 +764,9 @@ export default function App() {
           <OrderDetailDrawer
             order={selectedOrder}
             allOrders={workspace.orders}
+            ignoredOrders={workspace.ignoredOrders}
+            standingOrders={workspace.standingOrders}
+            customerProfiles={workspace.customerProfiles}
             items={workspace.items}
             channels={workspace.channels}
             days={workspace.days}
@@ -779,6 +785,15 @@ export default function App() {
               await refreshWorkspace();
               showToast('Order updated');
               setSelectedOrderId(null);
+            }}
+            onSaveCustomerProfile={async (payload) => {
+              await api.saveCustomerProfile(payload);
+              await refreshWorkspace();
+              showToast(
+                payload.isFlagged
+                  ? `Saved customer profile & flagged ${payload.displayName} (Undo available)`
+                  : `Saved customer notes for ${payload.displayName} (Undo available)`
+              );
             }}
             onQuickSlotOrder={async (orderId, date, draftPatch) => {
               if (draftPatch) {
@@ -930,6 +945,8 @@ export default function App() {
             initialDate={quickAddInitialDate}
             items={workspace.items}
             channels={workspace.channels}
+            allOrders={[...workspace.orders, ...workspace.ignoredOrders]}
+            customerProfiles={workspace.customerProfiles}
             odooConfigured={workspace.odooStatus.configured}
             onClose={() => {
               setQuickAddOpen(false);
